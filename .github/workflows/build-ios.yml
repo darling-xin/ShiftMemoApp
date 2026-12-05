@@ -1,0 +1,63 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26
+        run: |
+          sudo xcode-select -switch /Applications/Xcode_26.6.app
+          xcodebuild -version
+          swift --version
+
+      - name: Show project targets
+        run: xcodebuild -list -project ShiftMemoApp/ShiftMemoApp.xcodeproj
+
+      - name: Build .app (unsigned)
+        run: |
+          xcodebuild build \
+            -project ShiftMemoApp/ShiftMemoApp.xcodeproj \
+            -target ShiftMemoApp \
+            -configuration Release \
+            -sdk iphoneos \
+            CONFIGURATION_BUILD_DIR="$PWD/build/Products" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER=""
+
+      - name: Package IPA
+        run: |
+          set -e
+          APP="build/Products/ShiftMemoApp.app"
+          if [ ! -d "$APP" ]; then
+            echo "::error::未找到构建产物 $APP"
+            find build -maxdepth 4 -name "*.app" -print || true
+            exit 1
+          fi
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          # 侧载工具需要的是 zip 格式的 .ipa，Payload 目录必须在压缩包根层级
+          zip -qry ShiftMemoApp.ipa Payload
+          ls -lh ShiftMemoApp.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShiftMemoApp-ipa
+          path: ShiftMemoApp.ipa
+          if-no-files-found: error
+          retention-days: 30
