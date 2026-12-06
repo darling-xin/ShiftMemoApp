@@ -91,7 +91,7 @@ struct HomeDashboardView: View {
     }
 
     private var tomorrowWeatherCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Text("明日天气")
@@ -115,14 +115,17 @@ struct HomeDashboardView: View {
                             .lineLimit(1)
                     }
                     .foregroundStyle(AppTheme.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: 32)
                     .background(
-                        RoundedRectangle(cornerRadius: AppTheme.tagRadius, style: .continuous)
+                        Capsule()
                             .fill(AppTheme.raised)
                     )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("切换天气城市")
 
                 if weatherManager.savedLocation != nil {
                     Button {
@@ -138,17 +141,19 @@ struct HomeDashboardView: View {
                                     .foregroundStyle(AppTheme.textSecondary)
                             }
                         }
-                        .frame(width: 26, height: 26)
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(weatherManager.isLoading)
+                    .accessibilityLabel("刷新明日天气")
                 }
             }
 
             if weatherManager.savedLocation == nil && weatherManager.report == nil {
                 weatherSetupPlaceholder
             } else if weatherManager.isLoading && weatherManager.report == nil {
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     ProgressView()
                     Text("正在获取明日天气与穿衣建议...")
                         .font(.subheadline)
@@ -176,7 +181,7 @@ struct HomeDashboardView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(AppTheme.accent)
                 }
-                .padding(10)
+                .padding(12)
                 .background(
                     RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
                         .fill(AppTheme.raised)
@@ -194,43 +199,35 @@ struct HomeDashboardView: View {
                 .foregroundStyle(AppTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 10) {
-                Button {
-                    Task { await weatherManager.requestCurrentLocationAndFetch() }
-                } label: {
-                    HStack(spacing: 6) {
-                        if weatherManager.isLocating {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "location.fill")
+            LiquidGlassBarContainer(spacing: 4) {
+                HStack(spacing: 12) {
+                    Button {
+                        Task { await weatherManager.requestCurrentLocationAndFetch() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if weatherManager.isLocating {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "location.fill")
+                            }
+                            Text(weatherManager.isLocating ? "定位中..." : "获取当前位置")
                         }
-                        Text(weatherManager.isLocating ? "定位中..." : "获取当前位置")
-                    }
-                    .font(.caption.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                }
-                .liquidGlassProminentAction()
-                .disabled(weatherManager.isLocating)
-
-                Button {
-                    showingLocationSheet = true
-                } label: {
-                    Label("手动选城市", systemImage: "building.2")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(AppTheme.textPrimary)
+                        .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(
-                            RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                                .fill(AppTheme.raised)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                                .strokeBorder(AppTheme.hairline, lineWidth: 1)
-                        )
+                    }
+                    .liquidGlassProminentAction()
+                    .disabled(weatherManager.isLocating)
+
+                    Button {
+                        showingLocationSheet = true
+                    } label: {
+                        Label("手动选城市", systemImage: "building.2")
+                            .font(.caption.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .liquidGlassSecondaryAction()
                 }
-                .buttonStyle(.plain)
             }
         }
     }
@@ -251,7 +248,7 @@ struct HomeDashboardView: View {
                         .foregroundStyle(info.tint)
                 }
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(info.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(AppTheme.textPrimary)
@@ -320,7 +317,7 @@ struct HomeDashboardView: View {
                                     .font(.caption2.weight(.medium))
                                     .foregroundStyle(AppTheme.accent)
                                     .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
+                                    .padding(.vertical, 4)
                                     .background(
                                         RoundedRectangle(cornerRadius: AppTheme.tagRadius, style: .continuous)
                                             .fill(AppTheme.card)

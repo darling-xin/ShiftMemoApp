@@ -25,17 +25,33 @@ struct WishlistHubView: View {
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                // Apple HIG：悬浮分段控制栏置于 Liquid Glass 控制层，内容在下方滚过
-                Picker("生活备忘模块", selection: $selectedSection) {
+                let segmentedPicker = Picker("生活备忘模块", selection: $selectedSection) {
                     ForEach(SubSection.allCases) { section in
                         Text(section.rawValue).tag(section)
                     }
                 }
                 .pickerStyle(.segmented)
-                .padding(4)
-                .liquidGlassControl(cornerRadius: AppTheme.innerCardRadius, interactive: false)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+
+                // Apple HIG：iOS 26 原生分段控件已内置 Liquid Glass，严禁外层再套玻璃（玻璃叠玻璃）
+                #if compiler(>=6.2)
+                if #available(iOS 26.0, *) {
+                    segmentedPicker
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                } else {
+                    segmentedPicker
+                        .padding(4)
+                        .liquidGlassControl(cornerRadius: AppTheme.innerCardRadius, interactive: false)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                }
+                #else
+                segmentedPicker
+                    .padding(4)
+                    .liquidGlassControl(cornerRadius: AppTheme.innerCardRadius, interactive: false)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                #endif
             }
             .navigationTitle(selectedSection.rawValue)
             .navigationBarTitleDisplayMode(.inline)

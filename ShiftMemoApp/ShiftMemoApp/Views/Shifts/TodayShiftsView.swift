@@ -108,9 +108,11 @@ struct TodayShiftsView: View {
                     Image(systemName: "chevron.left")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(AppTheme.textSecondary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 44, height: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("上一周")
 
                 Spacer()
 
@@ -142,9 +144,11 @@ struct TodayShiftsView: View {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(AppTheme.textSecondary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 44, height: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("下一周")
             }
 
             HStack(spacing: 8) {
@@ -216,7 +220,7 @@ struct TodayShiftsView: View {
             }
 
             // 控制层使用 Liquid Glass 容器承载筛选按钮
-            LiquidGlassBarContainer(spacing: 8) {
+            LiquidGlassBarContainer(spacing: 4) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         filterChip(title: "全部", shift: nil)
@@ -240,7 +244,7 @@ struct TodayShiftsView: View {
                             .padding(.vertical, 8)
                         }
                         .buttonStyle(.plain)
-                        .liquidGlassControl(cornerRadius: AppTheme.controlRadius)
+                        .liquidGlassControl(useCapsule: true)
                     }
                     .padding(.vertical, 2)
                 }
@@ -270,8 +274,8 @@ struct TodayShiftsView: View {
         }
         .buttonStyle(.plain)
         .liquidGlassControl(
-            cornerRadius: AppTheme.controlRadius,
-            tintColor: isSelected ? AppTheme.accentFill : nil
+            tintColor: isSelected ? AppTheme.accentFill : nil,
+            useCapsule: true
         )
     }
 
@@ -460,9 +464,10 @@ private struct QuickEditShiftSheet: View {
     private let presetShifts: [String] = [
         "正1", "正2", "正3", "正4", "正",
         "摆药-艾办", "调配", "加药-住院", "01机-住院",
+        "正1+夜辅", "正2+夜辅", "正3+夜辅", "摆药-艾办+夜辅",
         "中1", "中2", "中3",
         "夜", "夜辅1", "夜辅2", "下",
-        "休", "调休", "请假"
+        "休", "补休", "调休", "请假", "培训"
     ]
 
     private var parsedPreview: (ShiftType, String) {
