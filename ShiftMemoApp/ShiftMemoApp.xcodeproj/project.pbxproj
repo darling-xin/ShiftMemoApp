@@ -186,7 +186,8 @@
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "班表助手";
+				INFOPLIST_KEY_CFBundleDisplayName = "KyleDesk";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "用于获取所在城市并查询次日天气与穿衣建议";
 				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于读取每周排班表截图并在本机进行文字识别";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -214,7 +215,8 @@
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "班表助手";
+				INFOPLIST_KEY_CFBundleDisplayName = "KyleDesk";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "用于获取所在城市并查询次日天气与穿衣建议";
 				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于读取每周排班表截图并在本机进行文字识别";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;

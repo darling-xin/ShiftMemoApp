@@ -2,10 +2,10 @@ import SwiftUI
 import SwiftData
 
 /// 排班主界面：
-/// 1. 顶部显示「我」今天与明天的班次工牌
-/// 2. 周一为第一天、周日为最后一天的 7 天切换条
-/// 3. Liquid Glass 悬浮筛选栏（仅控制层使用玻璃材质）
-/// 4. 按【见习与第三方人员】【医院人员】【实习生】严格分组展示当日名单与次日班型
+/// 1. 周一为第一天、周日为最后一天的 7 天切换条
+/// 2. Liquid Glass 悬浮筛选栏（仅控制层使用玻璃材质）
+/// 3. 按【见习与第三方人员】【医院人员】【实习生】严格分组展示当日名单与次日班型，并对本人排班行进行高亮突出
+/// 4. 右上角保留「导入与设置」入口
 struct TodayShiftsView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \ShiftEntry.date) private var allEntries: [ShiftEntry]
@@ -13,11 +13,10 @@ struct TodayShiftsView: View {
     @AppStorage("myStaffName") private var myStaffName: String = "林默"
     @AppStorage("myStaffCategory") private var myCategoryRaw: String = StaffCategory.thirdParty.rawValue
 
-    @State private var selectedDate: Date = Calendar.mondayFirst.startOfDay(for: .now)
+    @Binding var selectedDate: Date
     @State private var hideOffStaff: Bool = true
     @State private var selectedShiftFilter: ShiftType? = nil
     @State private var showingImportSheet: Bool = false
-    @State private var showingThemeSheet: Bool = false
     @State private var editingEntry: ShiftEntry?
 
     private let calendar = Calendar.mondayFirst
@@ -27,19 +26,10 @@ struct TodayShiftsView: View {
     }
 
     private var today: Date { calendar.startOfDay(for: .now) }
-    private var tomorrow: Date { calendar.date(byAdding: .day, value: 1, to: today) ?? today }
 
     /// 严格从周一为第一天到周日为最后一天的本周 7 天
     private var weekDates: [Date] {
         calendar.mondayToSundayDates(for: selectedDate)
-    }
-
-    private var myTodayEntry: ShiftEntry? {
-        findMyEntry(on: today)
-    }
-
-    private var myTomorrowEntry: ShiftEntry? {
-        findMyEntry(on: tomorrow)
     }
 
     private var hasAnyEntriesOnSelectedDay: Bool {
@@ -57,15 +47,6 @@ struct TodayShiftsView: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 20) {
-                    HeroMyShiftCard(
-                        myName: myStaffName,
-                        myCategoryTitle: myCategory.rawValue,
-                        todayEntry: myTodayEntry,
-                        tomorrowEntry: myTomorrowEntry,
-                        onSelectToday: { withAnimation(.snappy) { selectedDate = today } },
-                        onSelectTomorrow: { withAnimation(.snappy) { selectedDate = tomorrow } }
-                    )
-
                     weekDateStrip
 
                     filterControls
@@ -95,22 +76,13 @@ struct TodayShiftsView: View {
             .background(AppTheme.bg)
             .navigationTitle("工作排班")
             .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        showingThemeSheet = true
-                    } label: {
-                        Label("主题", systemImage: "paintpalette")
-                    }
-
+                ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showingImportSheet = true
                     } label: {
-                        Label("导入", systemImage: "tray.and.arrow.down")
+                        Label("导入与设置", systemImage: "tray.and.arrow.down")
                     }
                 }
-            }
-            .sheet(isPresented: $showingThemeSheet) {
-                ThemeSettingsSheet()
             }
             .sheet(isPresented: $showingImportSheet) {
                 NavigationStack {
@@ -355,6 +327,7 @@ struct TodayShiftsView: View {
                     }
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous))
             .solidCardSurface(cornerRadius: AppTheme.cardRadius)
         }
     }
@@ -367,33 +340,33 @@ struct TodayShiftsView: View {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: AppTheme.tagRadius, style: .continuous)
-                        .fill(isMe ? AppTheme.accent.opacity(0.12) : AppTheme.raised)
+                        .fill(isMe ? AppTheme.accentFill : AppTheme.raised)
                         .frame(width: 28, height: 28)
                     Text(String(entry.personName.prefix(1)))
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(isMe ? AppTheme.accent : AppTheme.textSecondary)
+                        .foregroundStyle(isMe ? AppTheme.onAccent : AppTheme.textSecondary)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(entry.personName)
-                            .font(.subheadline.weight(isMe ? .semibold : .medium))
-                            .foregroundStyle(AppTheme.textPrimary)
+                            .font(.subheadline.weight(isMe ? .bold : .medium))
+                            .foregroundStyle(isMe ? AppTheme.accent : AppTheme.textPrimary)
                         if isMe {
                             Text("本人")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(AppTheme.accent)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(AppTheme.onAccent)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(
                                     RoundedRectangle(cornerRadius: AppTheme.tagRadius, style: .continuous)
-                                        .fill(AppTheme.raised)
+                                        .fill(AppTheme.accentFill)
                                 )
                         }
                     }
                     Text(nextDaySummary(for: entry))
                         .font(.caption)
-                        .foregroundStyle(AppTheme.textMuted)
+                        .foregroundStyle(isMe ? AppTheme.textSecondary : AppTheme.textMuted)
                 }
 
                 Spacer()
@@ -403,6 +376,16 @@ struct TodayShiftsView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 12)
             .frame(minHeight: 48)
+            .background(isMe ? AppTheme.accent.opacity(0.11) : Color.clear)
+            .overlay(alignment: .leading) {
+                if isMe {
+                    Capsule()
+                        .fill(AppTheme.accentFill)
+                        .frame(width: 3.5)
+                        .padding(.vertical, 6)
+                        .padding(.leading, 2)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

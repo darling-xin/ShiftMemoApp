@@ -1,19 +1,123 @@
 import SwiftUI
 import SwiftData
+import Observation
 
-/// 想买清单：支持物品分组、预计价格汇总统计、单主色占比条、已购/待购切换
+/// 心愿购物分组管理器（UserDefaults 持久化：支持自由新增、重命名与彻底删除任意默认/自定义分组）
+@Observable
+final class WishBuyGroupManager {
+    static let shared = WishBuyGroupManager()
+
+    private static let storageKey = "wishBuyManagedGroups"
+    private var needsInitialCustomMerge: Bool
+
+    var groups: [String] {
+        didSet {
+            save()
+        }
+    }
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.storageKey),
+           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            self.groups = decoded
+            self.needsInitialCustomMerge = false
+        } else {
+            self.groups = WishBuyItem.defaultGroups
+            self.needsInitialCustomMerge = true
+            save()
+        }
+    }
+
+    /// 仅在首次升级迁移时合并历史物品中的自定义分组；后续被删除的默认分组不会复活
+    func bootstrapCustomGroupsIfNeeded(from items: [WishBuyItem]) {
+        guard needsInitialCustomMerge else { return }
+        needsInitialCustomMerge = false
+        var merged = groups
+        for item in items {
+            let trimmed = item.groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, trimmed != "未分组", !merged.contains(trimmed) {
+                merged.append(trimmed)
+            }
+        }
+        if merged != groups {
+            groups = merged
+        }
+    }
+
+    func add(_ rawName: String) {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != "全部",
+              trimmed != "未分组",
+              !groups.contains(trimmed) else {
+            return
+        }
+        groups.append(trimmed)
+    }
+
+    func remove(_ name: String) {
+        groups.removeAll { $0 == name }
+    }
+
+    func rename(from oldName: String, to rawNewName: String) {
+        let newName = rawNewName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty,
+              newName != "全部",
+              newName != "未分组",
+              oldName != newName,
+              let idx = groups.firstIndex(of: oldName) else {
+            return
+        }
+        if groups.contains(newName) {
+            groups.remove(at: idx)
+        } else {
+            groups[idx] = newName
+        }
+    }
+
+    func resetDefaults(keepingCustomFrom items: [WishBuyItem] = []) {
+        var next = WishBuyItem.defaultGroups
+        for item in items {
+            let trimmed = item.groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, trimmed != "未分组", !next.contains(trimmed) {
+                next.append(trimmed)
+            }
+        }
+        groups = next
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(groups) {
+            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        }
+    }
+}
+
+/// 想买清单：支持自由删除/管理分组标签、预计价格汇总统计、单主色占比条、已购/待购切换
 struct WishBuyListView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \WishBuyItem.createdAt, order: .reverse) private var items: [WishBuyItem]
 
+    @State private var groupManager = WishBuyGroupManager.shared
     @State private var selectedGroup: String = "全部"
     @State private var showPurchased: Bool = false
     @State private var showingAddSheet: Bool = false
+    @State private var showingManageGroupsSheet: Bool = false
     @State private var editingItem: WishBuyItem?
 
-    private var allGroups: [String] {
-        let custom = Set(items.map(\.groupName)).filter { !WishBuyItem.defaultGroups.contains($0) }
-        return ["全部"] + WishBuyItem.defaultGroups + custom.sorted()
+    // 分组标签长按上下文菜单的删除/重命名状态
+    @State private var groupPendingDelete: String?
+    @State private var showingDeleteGroupConfirm: Bool = false
+    @State private var groupPendingRename: String?
+    @State private var renameGroupText: String = ""
+    @State private var showingRenameGroupAlert: Bool = false
+
+    private var filterGroups: [String] {
+        var list = ["全部"] + groupManager.groups
+        if items.contains(where: { $0.groupName == "未分组" }) && !list.contains("未分组") {
+            list.append("未分组")
+        }
+        return list
     }
 
     private var pendingItems: [WishBuyItem] {
@@ -77,8 +181,10 @@ struct WishBuyListView: View {
                 LiquidGlassBarContainer(spacing: 8) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(allGroups, id: \.self) { group in
+                            ForEach(filterGroups, id: \.self) { group in
                                 let active = selectedGroup == group
+                                let isManaged = group != "全部" && group != "未分组"
+
                                 Button {
                                     withAnimation(.snappy) { selectedGroup = group }
                                 } label: {
@@ -93,7 +199,40 @@ struct WishBuyListView: View {
                                     cornerRadius: AppTheme.controlRadius,
                                     tintColor: active ? AppTheme.accentFill : nil
                                 )
+                                .contextMenu {
+                                    if isManaged {
+                                        Button {
+                                            groupPendingRename = group
+                                            renameGroupText = group
+                                            showingRenameGroupAlert = true
+                                        } label: {
+                                            Label("重命名分组", systemImage: "pencil")
+                                        }
+
+                                        Button(role: .destructive) {
+                                            requestDeleteGroup(group)
+                                        } label: {
+                                            Label("删除分组", systemImage: "trash")
+                                        }
+                                    }
+                                }
                             }
+
+                            Button {
+                                showingManageGroupsSheet = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "slider.horizontal.3")
+                                        .font(.caption2)
+                                    Text("管理")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .foregroundStyle(AppTheme.textSecondary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.plain)
+                            .liquidGlassControl(cornerRadius: AppTheme.controlRadius)
                         }
                         .padding(.vertical, 4)
                     }
@@ -112,7 +251,7 @@ struct WishBuyListView: View {
                 ContentUnavailableView {
                     Label(showPurchased ? "还没有已买记录" : "待买清单为空", systemImage: "bag")
                 } description: {
-                    Text("记下想买的物品与预计价格，按分组管理预算")
+                    Text("记下想买的物品与预计价格，长按或点“管理”可自由删改分组标签")
                 } actions: {
                     Button("添加想买物品") { showingAddSheet = true }
                         .liquidGlassProminentAction()
@@ -146,8 +285,20 @@ struct WishBuyListView: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(AppTheme.bg)
+        .onAppear {
+            groupManager.bootstrapCustomGroupsIfNeeded(from: items)
+            if !filterGroups.contains(selectedGroup) {
+                selectedGroup = "全部"
+            }
+        }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showingManageGroupsSheet = true
+                } label: {
+                    Label("管理分组", systemImage: "tag")
+                }
+
                 Button {
                     showingAddSheet = true
                 } label: {
@@ -157,15 +308,122 @@ struct WishBuyListView: View {
             }
         }
         .sheet(isPresented: $showingAddSheet) {
-            AddWishBuySheet(existingGroups: Array(Set(WishBuyItem.defaultGroups + items.map(\.groupName))).sorted())
+            AddWishBuySheet(
+                existingGroups: groupManager.groups,
+                onCreateGroup: { newGroup in
+                    groupManager.add(newGroup)
+                }
+            )
         }
         .sheet(item: $editingItem) { item in
             AddWishBuySheet(
-                existingGroups: Array(Set(WishBuyItem.defaultGroups + items.map(\.groupName))).sorted(),
-                editingItem: item
+                existingGroups: groupManager.groups,
+                editingItem: item,
+                onCreateGroup: { newGroup in
+                    groupManager.add(newGroup)
+                }
             )
         }
+        .sheet(isPresented: $showingManageGroupsSheet) {
+            ManageWishGroupsSheet(
+                items: items,
+                selectedGroup: $selectedGroup
+            )
+        }
+        .confirmationDialog(
+            "删除分组「\(groupPendingDelete ?? "")」",
+            isPresented: $showingDeleteGroupConfirm,
+            titleVisibility: .visible
+        ) {
+            if let group = groupPendingDelete {
+                let count = items.filter { $0.groupName == group }.count
+                Button("仅删除分组（\(count) 件物品移至未分组）") {
+                    deleteGroupOnly(group)
+                }
+                Button("删除分组及全部 \(count) 件物品", role: .destructive) {
+                    deleteGroupAndItems(group)
+                }
+                Button("取消", role: .cancel) {
+                    groupPendingDelete = nil
+                }
+            }
+        } message: {
+            Text("请选择如何处理该分组下已有的想买物品。")
+        }
+        .alert("重命名分组", isPresented: $showingRenameGroupAlert) {
+            TextField("分组名称", text: $renameGroupText)
+            Button("取消", role: .cancel) {
+                groupPendingRename = nil
+            }
+            Button("保存") {
+                if let oldName = groupPendingRename {
+                    applyGroupRename(from: oldName, to: renameGroupText)
+                }
+                groupPendingRename = nil
+            }
+        } message: {
+            Text("该分组下的所有物品将同步更新为新名称。")
+        }
     }
+
+    // MARK: - Group Actions
+
+    private func requestDeleteGroup(_ group: String) {
+        let count = items.filter { $0.groupName == group }.count
+        if count == 0 {
+            withAnimation(.snappy) {
+                groupManager.remove(group)
+                if selectedGroup == group {
+                    selectedGroup = "全部"
+                }
+            }
+        } else {
+            groupPendingDelete = group
+            showingDeleteGroupConfirm = true
+        }
+    }
+
+    private func deleteGroupOnly(_ group: String) {
+        withAnimation(.snappy) {
+            for item in items where item.groupName == group {
+                item.groupName = "未分组"
+            }
+            groupManager.remove(group)
+            if selectedGroup == group {
+                selectedGroup = "全部"
+            }
+            groupPendingDelete = nil
+        }
+    }
+
+    private func deleteGroupAndItems(_ group: String) {
+        withAnimation(.snappy) {
+            for item in items where item.groupName == group {
+                modelContext.delete(item)
+            }
+            groupManager.remove(group)
+            if selectedGroup == group {
+                selectedGroup = "全部"
+            }
+            groupPendingDelete = nil
+        }
+    }
+
+    private func applyGroupRename(from oldName: String, to rawNewName: String) {
+        let trimmed = rawNewName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "全部", trimmed != "未分组" else { return }
+        withAnimation(.snappy) {
+            groupManager.rename(from: oldName, to: trimmed)
+            for item in items where item.groupName == oldName {
+                item.groupName = trimmed
+            }
+            if selectedGroup == oldName {
+                selectedGroup = trimmed
+            }
+        }
+    }
+
+    // MARK: - Subviews
 
     private var budgetSummaryCard: some View {
         VStack(spacing: 12) {
@@ -292,16 +550,214 @@ struct WishBuyListView: View {
     }
 }
 
+/// 分组标签管理弹窗：自由新增、重命名、左滑或点击垃圾桶彻底删除任意分组
+private struct ManageWishGroupsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+
+    let items: [WishBuyItem]
+    @Binding var selectedGroup: String
+
+    @State private var groupManager = WishBuyGroupManager.shared
+    @State private var newGroupName: String = ""
+    @State private var pendingDeleteGroup: String?
+    @State private var showingDeleteConfirm: Bool = false
+    @State private var pendingRenameGroup: String?
+    @State private var renameText: String = ""
+    @State private var showingRenameAlert: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("新增分组标签") {
+                    HStack(spacing: 8) {
+                        TextField("输入新分组名称", text: $newGroupName)
+                        Button("添加") {
+                            let trimmed = newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { return }
+                            withAnimation(.snappy) {
+                                groupManager.add(trimmed)
+                                newGroupName = ""
+                            }
+                        }
+                        .disabled(newGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                Section {
+                    if groupManager.groups.isEmpty {
+                        Text("暂无分组标签，可在上方添加，或点击下方恢复默认分组。")
+                            .font(.subheadline)
+                            .foregroundStyle(AppTheme.textMuted)
+                    } else {
+                        ForEach(groupManager.groups, id: \.self) { group in
+                            let count = items.filter { $0.groupName == group }.count
+                            HStack(spacing: 12) {
+                                Button {
+                                    pendingRenameGroup = group
+                                    renameText = group
+                                    showingRenameAlert = true
+                                } label: {
+                                    HStack {
+                                        Text(group)
+                                            .foregroundStyle(AppTheme.textPrimary)
+                                        Spacer()
+                                        Text("\(count) 件")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(AppTheme.textMuted)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button(role: .destructive) {
+                                    requestDelete(group)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.subheadline)
+                                        .foregroundStyle(AppTheme.danger)
+                                        .frame(width: 28, height: 28)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .onDelete { offsets in
+                            let targets = offsets.compactMap { idx in
+                                groupManager.groups.indices.contains(idx) ? groupManager.groups[idx] : nil
+                            }
+                            if let first = targets.first {
+                                requestDelete(first)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("已有分组（点名称重命名 · 左滑或点图标删除）")
+                } footer: {
+                    Text("所有预设及自定义分组均可自由删除；删除含物品的分组时可选择保留物品到“未分组”或一并删除。")
+                }
+
+                Section {
+                    Button("恢复默认分组") {
+                        withAnimation(.snappy) {
+                            groupManager.resetDefaults(keepingCustomFrom: items)
+                        }
+                    }
+                    .foregroundStyle(AppTheme.textSecondary)
+                }
+            }
+            .navigationTitle("管理物品分组")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+            .confirmationDialog(
+                "删除分组「\(pendingDeleteGroup ?? "")」",
+                isPresented: $showingDeleteConfirm,
+                titleVisibility: .visible
+            ) {
+                if let group = pendingDeleteGroup {
+                    let count = items.filter { $0.groupName == group }.count
+                    Button("仅删除分组（\(count) 件物品移至未分组）") {
+                        deleteGroupOnly(group)
+                    }
+                    Button("删除分组及全部 \(count) 件物品", role: .destructive) {
+                        deleteGroupAndItems(group)
+                    }
+                    Button("取消", role: .cancel) {
+                        pendingDeleteGroup = nil
+                    }
+                }
+            } message: {
+                Text("请选择如何处理该分组下已有的想买物品。")
+            }
+            .alert("重命名分组", isPresented: $showingRenameAlert) {
+                TextField("分组名称", text: $renameText)
+                Button("取消", role: .cancel) {
+                    pendingRenameGroup = nil
+                }
+                Button("保存") {
+                    if let oldName = pendingRenameGroup {
+                        applyRename(from: oldName, to: renameText)
+                    }
+                    pendingRenameGroup = nil
+                }
+            } message: {
+                Text("该分组下的所有物品将同步更新为新名称。")
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func requestDelete(_ group: String) {
+        let count = items.filter { $0.groupName == group }.count
+        if count == 0 {
+            withAnimation(.snappy) {
+                groupManager.remove(group)
+                if selectedGroup == group {
+                    selectedGroup = "全部"
+                }
+            }
+        } else {
+            pendingDeleteGroup = group
+            showingDeleteConfirm = true
+        }
+    }
+
+    private func deleteGroupOnly(_ group: String) {
+        withAnimation(.snappy) {
+            for item in items where item.groupName == group {
+                item.groupName = "未分组"
+            }
+            groupManager.remove(group)
+            if selectedGroup == group {
+                selectedGroup = "全部"
+            }
+            pendingDeleteGroup = nil
+        }
+    }
+
+    private func deleteGroupAndItems(_ group: String) {
+        withAnimation(.snappy) {
+            for item in items where item.groupName == group {
+                modelContext.delete(item)
+            }
+            groupManager.remove(group)
+            if selectedGroup == group {
+                selectedGroup = "全部"
+            }
+            pendingDeleteGroup = nil
+        }
+    }
+
+    private func applyRename(from oldName: String, to rawNewName: String) {
+        let trimmed = rawNewName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "全部", trimmed != "未分组" else { return }
+        withAnimation(.snappy) {
+            groupManager.rename(from: oldName, to: trimmed)
+            for item in items where item.groupName == oldName {
+                item.groupName = trimmed
+            }
+            if selectedGroup == oldName {
+                selectedGroup = trimmed
+            }
+        }
+    }
+}
+
 private struct AddWishBuySheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
 
     let existingGroups: [String]
     var editingItem: WishBuyItem? = nil
+    var onCreateGroup: (String) -> Void = { _ in }
 
     @State private var name = ""
     @State private var priceText = ""
-    @State private var groupName = "数码外设"
+    @State private var groupName = ""
     @State private var customGroupName = ""
     @State private var note = ""
 
@@ -320,6 +776,9 @@ private struct AddWishBuySheet: View {
                         ForEach(existingGroups, id: \.self) { g in
                             Text(g).tag(g)
                         }
+                        if editingItem?.groupName == "未分组" && !existingGroups.contains("未分组") {
+                            Text("未分组").tag("未分组")
+                        }
                         Text("+ 新建分组").tag("__CUSTOM__")
                     }
                     if groupName == "__CUSTOM__" {
@@ -335,9 +794,19 @@ private struct AddWishBuySheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        let resolvedGroup = groupName == "__CUSTOM__"
-                            ? (customGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "其他" : customGroupName.trimmingCharacters(in: .whitespacesAndNewlines))
-                            : groupName
+                        let resolvedGroup: String
+                        if groupName == "__CUSTOM__" {
+                            let custom = customGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if custom.isEmpty {
+                                resolvedGroup = "未分组"
+                            } else {
+                                resolvedGroup = custom
+                                onCreateGroup(custom)
+                            }
+                        } else {
+                            resolvedGroup = groupName.isEmpty ? "未分组" : groupName
+                        }
+
                         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
                         let price = Double(priceText) ?? 0
                         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -365,13 +834,15 @@ private struct AddWishBuySheet: View {
                 if let editingItem {
                     name = editingItem.name
                     priceText = editingItem.estimatedPrice > 0 ? String(format: "%.0f", editingItem.estimatedPrice) : ""
-                    if existingGroups.contains(editingItem.groupName) {
+                    if existingGroups.contains(editingItem.groupName) || editingItem.groupName == "未分组" {
                         groupName = editingItem.groupName
                     } else {
                         groupName = "__CUSTOM__"
                         customGroupName = editingItem.groupName
                     }
                     note = editingItem.note
+                } else {
+                    groupName = existingGroups.first ?? "__CUSTOM__"
                 }
             }
         }
