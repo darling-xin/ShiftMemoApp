@@ -178,7 +178,7 @@ struct WishBuyListView: View {
             }
 
             Section {
-                LiquidGlassBarContainer(spacing: 8) {
+                LiquidGlassBarContainer(spacing: 4) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(filterGroups, id: \.self) { group in
@@ -196,8 +196,8 @@ struct WishBuyListView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .liquidGlassControl(
-                                    cornerRadius: AppTheme.controlRadius,
-                                    tintColor: active ? AppTheme.accentFill : nil
+                                    tintColor: active ? AppTheme.accentFill : nil,
+                                    useCapsule: true
                                 )
                                 .contextMenu {
                                     if isManaged {
@@ -232,7 +232,7 @@ struct WishBuyListView: View {
                                 .padding(.vertical, 8)
                             }
                             .buttonStyle(.plain)
-                            .liquidGlassControl(cornerRadius: AppTheme.controlRadius)
+                            .liquidGlassControl(useCapsule: true)
                         }
                         .padding(.vertical, 4)
                     }
@@ -302,8 +302,7 @@ struct WishBuyListView: View {
                 Button {
                     showingAddSheet = true
                 } label: {
-                    Image(systemName: "plus")
-                        .font(.body.weight(.medium))
+                    Label("添加想买物品", systemImage: "plus")
                 }
             }
         }
@@ -616,9 +615,11 @@ private struct ManageWishGroupsSheet: View {
                                     Image(systemName: "trash")
                                         .font(.subheadline)
                                         .foregroundStyle(AppTheme.danger)
-                                        .frame(width: 28, height: 28)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("删除分组 \(group)")
                             }
                         }
                         .onDelete { offsets in

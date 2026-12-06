@@ -16,45 +16,70 @@ public struct ContentView: View {
     public init() {}
 
     public var body: some View {
-        let baseTabView = TabView(selection: $selectedTab) {
-            HomeDashboardView { targetDate in
-                shiftSelectedDate = targetDate
-                selectedTab = .shifts
+        let configuredTabView = Group {
+            if #available(iOS 18.0, *) {
+                TabView(selection: $selectedTab) {
+                    Tab("首页", systemImage: "house", value: AppTab.home) {
+                        HomeDashboardView { targetDate in
+                            shiftSelectedDate = targetDate
+                            selectedTab = .shifts
+                        }
+                    }
+
+                    Tab("排班", systemImage: "calendar", value: AppTab.shifts) {
+                        TodayShiftsView(selectedDate: $shiftSelectedDate)
+                    }
+
+                    Tab("订阅倒数", systemImage: "square.grid.2x2", value: AppTab.subscriptions) {
+                        SubscriptionAndCountdownView()
+                    }
+
+                    Tab("心愿清单", systemImage: "bookmark", value: AppTab.wishlist) {
+                        WishlistHubView()
+                    }
+                }
+            } else {
+                TabView(selection: $selectedTab) {
+                    HomeDashboardView { targetDate in
+                        shiftSelectedDate = targetDate
+                        selectedTab = .shifts
+                    }
+                    .tabItem {
+                        Label("首页", systemImage: "house")
+                    }
+                    .tag(AppTab.home)
+
+                    TodayShiftsView(selectedDate: $shiftSelectedDate)
+                        .tabItem {
+                            Label("排班", systemImage: "calendar")
+                        }
+                        .tag(AppTab.shifts)
+
+                    SubscriptionAndCountdownView()
+                        .tabItem {
+                            Label("订阅倒数", systemImage: "square.grid.2x2")
+                        }
+                        .tag(AppTab.subscriptions)
+
+                    WishlistHubView()
+                        .tabItem {
+                            Label("心愿清单", systemImage: "bookmark")
+                        }
+                        .tag(AppTab.wishlist)
+                }
             }
-            .tabItem {
-                Label("首页", systemImage: "house")
-            }
-            .tag(AppTab.home)
-
-            TodayShiftsView(selectedDate: $shiftSelectedDate)
-                .tabItem {
-                    Label("排班", systemImage: "calendar")
-                }
-                .tag(AppTab.shifts)
-
-            SubscriptionAndCountdownView()
-                .tabItem {
-                    Label("订阅倒数", systemImage: "square.grid.2x2")
-                }
-                .tag(AppTab.subscriptions)
-
-            WishlistHubView()
-                .tabItem {
-                    Label("心愿清单", systemImage: "bookmark")
-                }
-                .tag(AppTab.wishlist)
         }
         .tint(AppTheme.accent)
         .preferredColorScheme(themeManager.appearance.colorScheme)
 
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            baseTabView.tabBarMinimizeBehavior(.onScrollDown)
+            configuredTabView.tabBarMinimizeBehavior(.onScrollDown)
         } else {
-            baseTabView
+            configuredTabView
         }
         #else
-        baseTabView
+        configuredTabView
         #endif
     }
 }
