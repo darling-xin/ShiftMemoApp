@@ -269,13 +269,13 @@ struct ScheduleImportView: View {
         } header: {
             Text("导入第 \(selectedCategory.displayOrder + 1) 张表：\(selectedCategory.rawValue)")
         } footer: {
-            Text("支持“姓名, 周一, 周二...”或带日期表头（如 12/7），自动识别归类：含“正”/摆药-艾办/调配/加药-住院/01机-住院→早班，中1~3→中班，夜/下/夜辅→夜班，含“休”“假”→休息。")
+            Text("支持“姓名, 周一, 周二...”或带日期表头（如 12/7），自动识别归类：含“正”/“早”/摆药-艾办/调配/加药-住院/01机-住院→早班，中1~3/中班→中班，夜/下/夜辅→夜班，含“休”“假”→休息。")
         }
     }
 
     private let previewCorrectionCodes: [String] = [
-        "正1", "调配", "摆药-艾办", "加药-住院", "01机-住院",
-        "中1", "中2", "中3",
+        "正1", "正-分处方", "早八点半", "调配", "摆药-艾办", "加药-住院", "01机-住院",
+        "中1", "中2", "中3", "中班",
         "夜", "夜辅", "下",
         "休", "请假"
     ]
@@ -327,7 +327,7 @@ struct ScheduleImportView: View {
                         Text("姓名")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(AppTheme.textSecondary)
-                            .frame(width: 72, alignment: .leading)
+                            .frame(width: 92, alignment: .leading)
 
                         ForEach(dates, id: \.self) { date in
                             VStack(spacing: 1) {
@@ -338,7 +338,7 @@ struct ScheduleImportView: View {
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(AppTheme.textMuted)
                             }
-                            .frame(width: 76)
+                            .frame(width: 92)
                         }
                     }
                     .padding(.vertical, 8)
@@ -359,7 +359,7 @@ struct ScheduleImportView: View {
                                 .foregroundStyle(isMe ? AppTheme.accent : AppTheme.textPrimary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
-                                .frame(width: 72, alignment: .leading)
+                                .frame(width: 92, alignment: .leading)
 
                             ForEach(dates, id: \.self) { date in
                                 if let idx = draftIndex(personName: personName, date: date) {
@@ -378,14 +378,14 @@ struct ScheduleImportView: View {
                                             rawLabel: draft.rawShiftLabel,
                                             compact: true
                                         )
-                                        .frame(width: 76)
+                                        .frame(width: 92)
                                     }
                                     .buttonStyle(.plain)
                                 } else {
                                     Text("-")
                                         .font(.caption2)
                                         .foregroundStyle(AppTheme.textMuted)
-                                        .frame(width: 76)
+                                        .frame(width: 92)
                                 }
                             }
                         }

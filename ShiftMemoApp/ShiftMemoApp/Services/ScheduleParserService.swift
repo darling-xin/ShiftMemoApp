@@ -3,6 +3,7 @@ import Foundation
 import UIKit
 import ImageIO
 import CoreImage
+import CoreGraphics
 #endif
 #if canImport(Vision)
 import Vision
@@ -48,17 +49,19 @@ enum ScheduleParseError: LocalizedError {
 }
 
 /// 排班表解析服务：
-/// - iOS 26+ 优先使用 Apple Vision 原生表格结构识别 (RecognizeDocumentsRequest)
-/// - 通用/iOS 17–25 使用二维坐标网格重建 (列锚点对齐 + 空单元格保留 + 换行单元格合并)
+/// - 第一层：网格像素检测 + 逐格裁剪识别（彻底消除跨线粘连、彩色底纹漏字及单字“下”漏识）
+/// - 第二层：iOS 26+ Apple Vision 原生表格结构识别 (RecognizeDocumentsRequest)
+/// - 第三层：通用二维坐标网格重建 (列锚点对齐 + 粘连词元拆分 + 空单元格保留)
 /// - 同时支持 Excel / 微信制表符 / CSV 文本直接解析
 enum ScheduleParserService {
 
     private static let ocrCustomWords: [String] = [
         "正1", "正2", "正3", "正4", "正",
+        "正-分处方", "早八点半", "早班", "中班", "夜班",
         "摆药-艾办", "调配", "加药-住院", "01机-住院",
         "中1", "中2", "中3",
         "夜", "夜辅", "夜辅1", "夜辅2", "下",
-        "休", "调休", "公休", "年假", "请假",
+        "休", "调休", "公休", "年假", "请假", "实习生",
         "姓名", "序号", "周一", "周二", "周三", "周四", "周五", "周六", "周日",
         "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"
     ]
@@ -71,12 +74,25 @@ enum ScheduleParserService {
         category: StaffCategory,
         weekStartDate: Date
     ) async throws -> ScheduleParseResult {
-        guard let cgImage = resolvedCGImage(from: image) else {
+        let uprightCG = normalizedUprightCGImage(from: image)
+        guard let cgImage = uprightCG ?? resolvedCGImage(from: image) else {
             throw ScheduleParseError.imageDecodingFailed
         }
-        let orientation = cgImageOrientation(for: image.imageOrientation)
+        let orientation: CGImagePropertyOrientation = (uprightCG != nil)
+            ? .up
+            : cgImageOrientation(for: image.imageOrientation)
 
-        // 第一层：iOS 26+ 原生表格结构识别（直接提取行列与单元格边界）
+        // 第一层：有边框表格像素网格逐格裁剪识别（彻底防止跨单元格粘连与单字漏识）
+        if orientation == .up,
+           let gridResult = await recognizeWithPixelGridCells(
+               cgImage: cgImage,
+               category: category,
+               weekStartDate: weekStartDate
+           ), !gridResult.drafts.isEmpty {
+            return gridResult
+        }
+
+        // 第二层：iOS 26+ 原生表格结构识别（适合斜拍或弱边框表格）
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             if let nativeResult = try? await recognizeWithDocumentTables(
@@ -90,7 +106,7 @@ enum ScheduleParserService {
         }
         #endif
 
-        // 第二层：通用二维坐标列锚点网格重建（兼容 iOS 17–25 及无边框截图）
+        // 第三层：通用二维坐标列锚点网格重建（兼容 iOS 17–25 及无边框截图）
         let boxes = try await recognizeTextBoxes(cgImage: cgImage, orientation: orientation)
         guard !boxes.isEmpty else {
             throw ScheduleParseError.noRecognizedRows
@@ -108,6 +124,26 @@ enum ScheduleParserService {
             recognitionMethod: "二维坐标网格重建",
             personCount: personCount
         )
+    }
+
+    private static func normalizedUprightCGImage(from image: UIImage) -> CGImage? {
+        if image.imageOrientation == .up {
+            return resolvedCGImage(from: image)
+        }
+        let pixelScale = max(image.scale, 1.0)
+        let pixelSize = CGSize(
+            width: (image.size.width * pixelScale).rounded(),
+            height: (image.size.height * pixelScale).rounded()
+        )
+        guard pixelSize.width >= 1, pixelSize.height >= 1 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: pixelSize, format: format)
+        let rendered = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: pixelSize))
+        }
+        return rendered.cgImage
     }
 
     private static func resolvedCGImage(from image: UIImage) -> CGImage? {
@@ -132,7 +168,520 @@ enum ScheduleParserService {
         }
     }
 
-    // MARK: Layer 1 — iOS 26+ RecognizeDocumentsRequest 原生表格提取
+    // MARK: Layer 1 — 像素网格检测 + 逐格裁剪精准 OCR
+
+    private struct GrayscaleBuffer: Sendable {
+        let width: Int
+        let height: Int
+        let pixels: [UInt8]
+    }
+
+    private struct CellInkAnalysis: Sendable {
+        let interiorRect: CGRect
+        let bgGray: UInt8
+        let inkCount: Int
+    }
+
+    private struct LineScore {
+        let ratio: Double
+        let maxContig: Int
+    }
+
+    private static func recognizeWithPixelGridCells(
+        cgImage: CGImage,
+        category: StaffCategory,
+        weekStartDate: Date
+    ) async -> ScheduleParseResult? {
+        guard let buffer = makeGrayscaleBuffer(from: cgImage),
+              let (rowBounds, colBounds) = detectPixelTableGrid(in: buffer) else {
+            return nil
+        }
+
+        let rowCount = rowBounds.count - 1
+        let colCount = colBounds.count - 1
+        guard rowCount >= 3, colCount >= 6 else { return nil }
+
+        var grid = [[String]](repeating: [String](repeating: "", count: colCount), count: rowCount)
+        var jobs: [(r: Int, c: Int, ink: CellInkAnalysis)] = []
+        jobs.reserveCapacity(rowCount * colCount)
+
+        for r in 0..<rowCount {
+            for c in 0..<colCount {
+                let ink = analyzeCellInk(
+                    buffer: buffer,
+                    x0: colBounds[c],
+                    y0: rowBounds[r],
+                    x1: colBounds[c + 1],
+                    y1: rowBounds[r + 1]
+                )
+                if ink.inkCount >= 5 {
+                    jobs.append((r, c, ink))
+                }
+            }
+        }
+
+        guard !jobs.isEmpty else { return nil }
+
+        let maxConcurrency = 4
+        await withTaskGroup(of: (Int, Int, String).self) { group in
+            var inFlight = 0
+            for job in jobs {
+                if inFlight >= maxConcurrency, let done = await group.next() {
+                    grid[done.0][done.1] = done.2
+                    inFlight -= 1
+                }
+                group.addTask {
+                    let recognized = recognizeSingleCell(
+                        cgImage: cgImage,
+                        buffer: buffer,
+                        analysis: job.ink
+                    )
+                    return (job.r, job.c, recognized)
+                }
+                inFlight += 1
+            }
+            for await done in group {
+                grid[done.0][done.1] = done.2
+            }
+        }
+
+        let nonEmptyGrid = grid.filter { row in
+            row.contains { !$0.isEmpty }
+        }
+        let parsed = parseTableGrid(nonEmptyGrid, category: category, weekStartDate: weekStartDate)
+        guard !parsed.drafts.isEmpty else { return nil }
+
+        let tsv = formatGridAsTSV(nonEmptyGrid)
+        let personCount = Set(parsed.drafts.map(\.personName)).count
+        return ScheduleParseResult(
+            drafts: parsed.drafts,
+            rawRecognizedTable: tsv,
+            detectedWeekStart: parsed.detectedWeekStart,
+            recognitionMethod: "网格逐格精准识别",
+            personCount: personCount
+        )
+    }
+
+    private static func makeGrayscaleBuffer(from cgImage: CGImage) -> GrayscaleBuffer? {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return nil }
+        var pixels = [UInt8](repeating: 255, count: width * height)
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        let ok = pixels.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: width,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else {
+                return false
+            }
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? GrayscaleBuffer(width: width, height: height, pixels: pixels) : nil
+    }
+
+    private static func detectPixelTableGrid(
+        in buffer: GrayscaleBuffer
+    ) -> (rowBounds: [Int], colBounds: [Int])? {
+        let w = buffer.width
+        let h = buffer.height
+        guard w >= 120, h >= 80 else { return nil }
+        let px = buffer.pixels
+        let gap = max(4, min(8, Int(Double(min(w, h)) * 0.008)))
+
+        func scoreHorizontalLines(x0: Int, x1: Int) -> [LineScore] {
+            let span = max(1, x1 - x0)
+            var scores = [LineScore](repeating: LineScore(ratio: 0, maxContig: 0), count: h)
+            guard h >= 3 else { return scores }
+            for y in 1..<(h - 1) {
+                let base = y * w
+                let yU1 = max(0, y - 1) * w
+                let yD1 = min(h - 1, y + 1) * w
+                let yU2 = max(0, y - 2) * w
+                let yD2 = min(h - 1, y + 2) * w
+                var count = 0
+                var curRun = 0
+                var gapSinceLast = 0
+                var maxRun = 0
+                for x in x0..<x1 {
+                    let v = Int(px[base + x])
+                    let isLine = v < 232 && (
+                        v < 180
+                        || (Int(px[yU2 + x]) - v >= 8 && Int(px[yD2 + x]) - v >= 8)
+                        || (Int(px[yU1 + x]) - v >= 10 && Int(px[yD1 + x]) - v >= 10)
+                    )
+                    if isLine {
+                        count += 1
+                        curRun += 1 + gapSinceLast
+                        gapSinceLast = 0
+                        if curRun > maxRun { maxRun = curRun }
+                    } else if curRun > 0 {
+                        gapSinceLast += 1
+                        if gapSinceLast > 2 {
+                            curRun = 0
+                            gapSinceLast = 0
+                        }
+                    }
+                }
+                scores[y] = LineScore(ratio: Double(count) / Double(span), maxContig: maxRun)
+            }
+            return scores
+        }
+
+        func scoreVerticalLines(y0: Int, y1: Int) -> [LineScore] {
+            let span = max(1, y1 - y0)
+            var scores = [LineScore](repeating: LineScore(ratio: 0, maxContig: 0), count: w)
+            guard w >= 3 else { return scores }
+            for x in 1..<(w - 1) {
+                let xL1 = max(0, x - 1)
+                let xR1 = min(w - 1, x + 1)
+                let xL2 = max(0, x - 2)
+                let xR2 = min(w - 1, x + 2)
+                var count = 0
+                var curRun = 0
+                var gapSinceLast = 0
+                var maxRun = 0
+                for y in y0..<y1 {
+                    let row = y * w
+                    let v = Int(px[row + x])
+                    let isLine = v < 232 && (
+                        v < 180
+                        || (Int(px[row + xL2]) - v >= 8 && Int(px[row + xR2]) - v >= 8)
+                        || (Int(px[row + xL1]) - v >= 10 && Int(px[row + xR1]) - v >= 10)
+                    )
+                    if isLine {
+                        count += 1
+                        curRun += 1 + gapSinceLast
+                        gapSinceLast = 0
+                        if curRun > maxRun { maxRun = curRun }
+                    } else if curRun > 0 {
+                        gapSinceLast += 1
+                        if gapSinceLast > 2 {
+                            curRun = 0
+                            gapSinceLast = 0
+                        }
+                    }
+                }
+                scores[x] = LineScore(ratio: Double(count) / Double(span), maxContig: maxRun)
+            }
+            return scores
+        }
+
+        func clusterPeakLines(scores: [LineScore], ratioThresh: Double, minContig: Int) -> [Int] {
+            var indices: [Int] = []
+            for idx in scores.indices {
+                if scores[idx].ratio >= ratioThresh && scores[idx].maxContig >= minContig {
+                    indices.append(idx)
+                }
+            }
+            guard let first = indices.first else { return [] }
+            var groups: [[Int]] = [[first]]
+            for idx in indices.dropFirst() {
+                if let lastGroup = groups.last, let prev = lastGroup.last, idx - prev <= gap {
+                    groups[groups.count - 1].append(idx)
+                } else {
+                    groups.append([idx])
+                }
+            }
+            return groups.compactMap { group in
+                group.max { lhs, rhs in
+                    if scores[lhs].ratio != scores[rhs].ratio {
+                        return scores[lhs].ratio < scores[rhs].ratio
+                    }
+                    return scores[lhs].maxContig < scores[rhs].maxContig
+                }
+            }
+        }
+
+        func fillMissedLines(_ lines: [Int], scores: [LineScore], minRatio: Double) -> [Int] {
+            guard lines.count >= 3 else { return lines }
+            let diffs = zip(lines, lines.dropFirst()).map { $1 - $0 }.sorted()
+            let med = Double(diffs[diffs.count / 2])
+            guard med >= 8 else { return lines }
+            var result = [lines[0]]
+            for nxt in lines.dropFirst() {
+                let prev = result[result.count - 1]
+                let d = Double(nxt - prev)
+                if d >= 1.75 * med && d <= 2.25 * med {
+                    let mid = (prev + nxt) / 2
+                    let win = max(4, Int(d * 0.12))
+                    let lo = max(prev + 4, mid - win)
+                    let hi = min(nxt - 4, mid + win)
+                    if lo <= hi,
+                       let best = (lo...hi).max(by: { scores[$0].ratio < scores[$1].ratio }),
+                       scores[best].ratio >= minRatio {
+                        result.append(best)
+                    }
+                }
+                result.append(nxt)
+            }
+            return result
+        }
+
+        // Pass 1: 全图初探表格主边界
+        let hScores1 = scoreHorizontalLines(x0: 0, x1: w)
+        let vScores1 = scoreVerticalLines(y0: 0, y1: h)
+        let hl1 = clusterPeakLines(
+            scores: hScores1,
+            ratioThresh: 0.35,
+            minContig: max(40, Int(Double(w) * 0.15))
+        )
+        let vl1 = clusterPeakLines(
+            scores: vScores1,
+            ratioThresh: 0.30,
+            minContig: max(36, Int(Double(h) * 0.15))
+        )
+        guard hl1.count >= 4, vl1.count >= 5 else { return nil }
+
+        // Pass 2: 仅在表格跨度内精检并区分真实连续框线与文字笔画
+        let y0 = hl1[0]
+        let y1 = hl1[hl1.count - 1]
+        let x0 = vl1[0] > 30 ? 0 : vl1[0]
+        let x1 = (w - vl1[vl1.count - 1]) > 30 ? w : vl1[vl1.count - 1]
+        let spanW = max(1, x1 - x0)
+        let spanH = max(1, y1 - y0)
+
+        let hScores2 = scoreHorizontalLines(x0: x0, x1: x1)
+        let vScores2 = scoreVerticalLines(y0: y0, y1: y1)
+        var hl = clusterPeakLines(
+            scores: hScores2,
+            ratioThresh: 0.50,
+            minContig: max(40, Int(Double(spanW) * 0.22))
+        )
+        var vl = clusterPeakLines(
+            scores: vScores2,
+            ratioThresh: 0.50,
+            minContig: max(36, Int(Double(spanH) * 0.22))
+        )
+        hl = fillMissedLines(hl, scores: hScores2, minRatio: 0.25)
+        vl = fillMissedLines(vl, scores: vScores2, minRatio: 0.25)
+
+        guard hl.count >= 2, vl.count >= 2 else { return nil }
+
+        let rowDiffs = zip(hl, hl.dropFirst()).map { $1 - $0 }.sorted()
+        let colDiffs = zip(vl, vl.dropFirst()).map { $1 - $0 }.sorted()
+        let medRowH = rowDiffs[rowDiffs.count / 2]
+        let medColW = colDiffs[colDiffs.count / 2]
+
+        // 截图贴边裁剪时补齐外侧边缘列/行
+        if vl[0] > max(28, Int(Double(medColW) * 0.45)) {
+            let inkRows = (0..<(hl.count - 1)).filter { r in
+                analyzeCellInk(buffer: buffer, x0: 0, y0: hl[r], x1: vl[0], y1: hl[r + 1]).inkCount >= 5
+            }.count
+            if inkRows >= 2 { vl.insert(0, at: 0) }
+        }
+        if let lastV = vl.last, (w - lastV) > max(28, Int(Double(medColW) * 0.45)) {
+            let inkRows = (0..<(hl.count - 1)).filter { r in
+                analyzeCellInk(buffer: buffer, x0: lastV, y0: hl[r], x1: w, y1: hl[r + 1]).inkCount >= 5
+            }.count
+            if inkRows >= 2 { vl.append(w) }
+        }
+        if hl[0] > max(16, Int(Double(medRowH) * 0.45)) {
+            let inkCols = (0..<(vl.count - 1)).filter { c in
+                analyzeCellInk(buffer: buffer, x0: vl[c], y0: 0, x1: vl[c + 1], y1: hl[0]).inkCount >= 5
+            }.count
+            if inkCols >= 2 { hl.insert(0, at: 0) }
+        }
+        if let lastH = hl.last, (h - lastH) > max(16, Int(Double(medRowH) * 0.45)) {
+            let inkCols = (0..<(vl.count - 1)).filter { c in
+                analyzeCellInk(buffer: buffer, x0: vl[c], y0: lastH, x1: vl[c + 1], y1: h).inkCount >= 5
+            }.count
+            if inkCols >= 2 { hl.append(h) }
+        }
+
+        guard hl.count >= 4, hl.count <= 81, vl.count >= 7, vl.count <= 17 else { return nil }
+        return (hl, vl)
+    }
+
+    private static func analyzeCellInk(
+        buffer: GrayscaleBuffer,
+        x0: Int,
+        y0: Int,
+        x1: Int,
+        y1: Int
+    ) -> CellInkAnalysis {
+        let cellW = x1 - x0
+        let cellH = y1 - y0
+        let padX = max(2, min(4, cellW / 14))
+        let padY = max(2, min(4, cellH / 10))
+        let ix0 = x0 + padX
+        let iy0 = y0 + padY
+        let ix1 = x1 - padX
+        let iy1 = y1 - padY
+        guard ix1 - ix0 >= 6, iy1 - iy0 >= 4 else {
+            return CellInkAnalysis(interiorRect: .zero, bgGray: 255, inkCount: 0)
+        }
+
+        let w = buffer.width
+        let px = buffer.pixels
+        var edgeVals: [UInt8] = []
+        edgeVals.reserveCapacity((ix1 - ix0) * 2)
+        let topRow = iy0 * w
+        let botRow = (iy1 - 1) * w
+        for x in ix0..<ix1 {
+            edgeVals.append(px[topRow + x])
+            edgeVals.append(px[botRow + x])
+        }
+        edgeVals.sort()
+        let bgGray = edgeVals[min(edgeVals.count - 1, (edgeVals.count * 3) / 4)]
+
+        var inkCount = 0
+        let bgInt = Int(bgGray)
+        for y in iy0..<iy1 {
+            let row = y * w
+            for x in ix0..<ix1 {
+                if bgInt - Int(px[row + x]) >= 38 {
+                    inkCount += 1
+                }
+            }
+        }
+
+        let rect = CGRect(x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0)
+        return CellInkAnalysis(interiorRect: rect, bgGray: bgGray, inkCount: inkCount)
+    }
+
+    private static func recognizeSingleCell(
+        cgImage: CGImage,
+        buffer: GrayscaleBuffer,
+        analysis: CellInkAnalysis
+    ) -> String {
+        guard let cropped = cgImage.cropping(to: analysis.interiorRect) else { return "" }
+
+        let scale = max(2.0, min(3.0, 72.0 / max(analysis.interiorRect.height, 1.0)))
+        let pad: CGFloat = 20
+        let drawW = analysis.interiorRect.width * scale
+        let drawH = analysis.interiorRect.height * scale
+        let outW = max(1, Int((drawW + pad * 2).rounded()))
+        let outH = max(1, Int((drawH + pad * 2).rounded()))
+
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        if let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: outW,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) {
+            ctx.setFillColor(UIColor(white: CGFloat(analysis.bgGray) / 255.0, alpha: 1.0).cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
+            ctx.interpolationQuality = .high
+            ctx.draw(cropped, in: CGRect(x: pad, y: pad, width: drawW, height: drawH))
+            if let paddedCG = ctx.makeImage() {
+                let first = performCellTextRequest(on: paddedCG, minimumTextHeight: 0.04)
+                if !first.isEmpty { return first }
+            }
+        }
+
+        // 单字/浅色底纹补救：3x 高对比二值化白底黑字重试（解决孤立“下”“正”偶发漏识）
+        if let binaryCG = makeHighContrastCellCGImage(buffer: buffer, analysis: analysis) {
+            return performCellTextRequest(on: binaryCG, minimumTextHeight: 0.01)
+        }
+        return ""
+    }
+
+    private static func makeHighContrastCellCGImage(
+        buffer: GrayscaleBuffer,
+        analysis: CellInkAnalysis
+    ) -> CGImage? {
+        let ix0 = Int(analysis.interiorRect.minX)
+        let iy0 = Int(analysis.interiorRect.minY)
+        let iw = Int(analysis.interiorRect.width)
+        let ih = Int(analysis.interiorRect.height)
+        guard iw > 0, ih > 0 else { return nil }
+
+        let scale = 3
+        let pad = 28
+        let scaledW = iw * scale
+        let scaledH = ih * scale
+        let outW = scaledW + pad * 2
+        let outH = scaledH + pad * 2
+
+        var outPixels = [UInt8](repeating: 255, count: outW * outH)
+        let bgInt = Int(analysis.bgGray)
+        let bw = buffer.width
+        let px = buffer.pixels
+
+        for sy in 0..<ih {
+            let srcRow = (iy0 + sy) * bw
+            for sx in 0..<iw {
+                let isInk = (bgInt - Int(px[srcRow + ix0 + sx])) >= 34
+                if isInk {
+                    let dstY0 = pad + sy * scale
+                    let dstX0 = pad + sx * scale
+                    for dy in 0..<scale {
+                        let dstRow = (dstY0 + dy) * outW
+                        for dx in 0..<scale {
+                            outPixels[dstRow + dstX0 + dx] = 0
+                        }
+                    }
+                }
+            }
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        return outPixels.withUnsafeMutableBytes { ptr -> CGImage? in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: outW,
+                      height: outH,
+                      bitsPerComponent: 8,
+                      bytesPerRow: outW,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else {
+                return nil
+            }
+            return ctx.makeImage()
+        }
+    }
+
+    private static func performCellTextRequest(on cgImage: CGImage, minimumTextHeight: Float) -> String {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        request.usesLanguageCorrection = false
+        request.minimumTextHeight = minimumTextHeight
+        request.customWords = ocrCustomWords
+
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return ""
+        }
+        let observations = request.results ?? []
+        guard !observations.isEmpty else { return "" }
+
+        let sorted = observations.sorted { lhs, rhs in
+            let ly = 1.0 - lhs.boundingBox.midY
+            let ry = 1.0 - rhs.boundingBox.midY
+            if abs(ly - ry) > min(lhs.boundingBox.height, rhs.boundingBox.height) * 0.45 {
+                return ly < ry
+            }
+            return lhs.boundingBox.minX < rhs.boundingBox.minX
+        }
+
+        var merged = ""
+        for obs in sorted {
+            guard let top = obs.topCandidates(1).first else { continue }
+            let part = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !part.isEmpty else { continue }
+            merged = mergeCellFragments(merged, part)
+        }
+        return merged
+    }
+
+    // MARK: Layer 2 — iOS 26+ RecognizeDocumentsRequest 原生表格提取
 
     #if compiler(>=6.2)
     @available(iOS 26.0, *)
@@ -168,33 +717,64 @@ enum ScheduleParserService {
             let colCount = table.columns.count
             guard rowCount >= 2, colCount >= 2 else { continue }
 
-            var grid: [[String]] = []
-            grid.reserveCapacity(rowCount)
+            var grid = [[String]](repeating: [String](repeating: "", count: colCount), count: rowCount)
 
             for r in 0..<rowCount {
-                var rowValues: [String] = []
-                rowValues.reserveCapacity(colCount)
                 for c in 0..<colCount {
-                    if let cell = table.cell(row: r, col: c) {
-                        // 横向合并单元格只在首列输出，避免标题横幅重复填满每一列
-                        if cell.columnRange.lowerBound != c {
-                            rowValues.append("")
+                    guard let cell = table.cell(row: r, col: c),
+                          cell.rowRange.lowerBound == r,
+                          cell.columnRange.lowerBound == c else {
+                        continue
+                    }
+
+                    let transcript = cell.content.text.transcript
+                    if cell.rowRange.count > 1 && cell.columnRange.count == 1 {
+                        let lines = transcript
+                            .components(separatedBy: .newlines)
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        if lines.count == cell.rowRange.count {
+                            for (offset, lineText) in lines.enumerated() where (r + offset) < rowCount {
+                                grid[r + offset][c] = normalizeCellText(lineText)
+                            }
                         } else {
-                            let cleaned = normalizeCellText(cell.content.text.transcript)
-                            rowValues.append(cleaned)
+                            let compact = transcript.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: " ", with: "")
+                            let tokens = splitMergedShiftTokens(compact)
+                            if tokens.count == cell.rowRange.count {
+                                for (offset, tok) in tokens.enumerated() where (r + offset) < rowCount {
+                                    grid[r + offset][c] = tok
+                                }
+                            } else {
+                                grid[r][c] = normalizeCellText(transcript)
+                            }
+                        }
+                    } else if cell.columnRange.count > 1 && cell.rowRange.count == 1 {
+                        let cleaned = normalizeCellText(transcript)
+                        let tokens = splitMergedShiftTokens(cleaned)
+                        if tokens.count == cell.columnRange.count {
+                            for (offset, tok) in tokens.enumerated() where (c + offset) < colCount {
+                                grid[r][c + offset] = tok
+                            }
+                        } else {
+                            grid[r][c] = cleaned
                         }
                     } else {
-                        rowValues.append("")
+                        grid[r][c] = normalizeCellText(transcript)
                     }
-                }
-                if rowValues.contains(where: { !$0.isEmpty }) {
-                    grid.append(rowValues)
                 }
             }
 
-            let parsed = parseTableGrid(grid, category: category, weekStartDate: weekStartDate)
+            let nonEmptyGrid = grid.filter { row in row.contains { !$0.isEmpty } }
+
+            // 质量检查：如果数据格仍大量出现多个班次粘连（如“正-分处方早八点半”），放弃本表让 Layer 3 处理
+            let mergedCellCount = nonEmptyGrid.dropFirst(min(nonEmptyGrid.count, 2)).reduce(0) { total, row in
+                total + row.filter { splitMergedShiftTokens($0).count >= 2 }.count
+            }
+            if mergedCellCount >= 2 { continue }
+
+            let parsed = parseTableGrid(nonEmptyGrid, category: category, weekStartDate: weekStartDate)
             if !parsed.drafts.isEmpty {
-                let tsv = formatGridAsTSV(grid)
+                let tsv = formatGridAsTSV(nonEmptyGrid)
                 let personCount = Set(parsed.drafts.map(\.personName)).count
                 return ScheduleParseResult(
                     drafts: parsed.drafts,
@@ -209,7 +789,7 @@ enum ScheduleParserService {
     }
     #endif
 
-    // MARK: Layer 2 — 通用二维坐标识别 + 多单元格拆分 + 列锚点对齐
+    // MARK: Layer 3 — 通用二维坐标识别 + 多单元格拆分 + 列锚点对齐
 
     private struct OCRBox {
         let text: String
@@ -273,7 +853,7 @@ enum ScheduleParserService {
         }
     }
 
-    /// 如果 Vision 把横向多个单元格合并为同一条观察结果，按词元精准拆分为独立单元格框
+    /// 如果 Vision 把横向多个单元格合并为同一条观察结果，按词元精准拆分为独立单元格框（支持无空格粘连班次词元）
     private static func splitCandidateIntoBoxes(
         candidate: VNRecognizedText,
         fallbackRect: CGRect
@@ -282,8 +862,38 @@ enum ScheduleParserService {
         let topDownMinY = 1.0 - fallbackRect.maxY
         let topDownMaxY = 1.0 - fallbackRect.minY
 
-        let tokenRanges = nonWhitespaceTokenRanges(in: str)
-        guard tokenRanges.count >= 2 else {
+        let wsRanges = nonWhitespaceTokenRanges(in: str)
+        var effectiveRanges = wsRanges
+        var forcedSplit = false
+
+        if wsRanges.count == 1 && fallbackRect.width > 0.16 {
+            let glued = splitKnownShiftTokenRanges(in: str)
+            if glued.count >= 2 {
+                effectiveRanges = glued
+                forcedSplit = true
+            }
+        } else if wsRanges.count >= 2 {
+            var expanded: [Range<String.Index>] = []
+            for r in wsRanges {
+                let sub = String(str[r])
+                let glued = splitKnownShiftTokenRanges(in: sub)
+                if glued.count >= 2 {
+                    forcedSplit = true
+                    for gr in glued {
+                        let startOff = sub.distance(from: sub.startIndex, to: gr.lowerBound)
+                        let endOff = sub.distance(from: sub.startIndex, to: gr.upperBound)
+                        let sIdx = str.index(r.lowerBound, offsetBy: startOff)
+                        let eIdx = str.index(r.lowerBound, offsetBy: endOff)
+                        expanded.append(sIdx..<eIdx)
+                    }
+                } else {
+                    expanded.append(r)
+                }
+            }
+            effectiveRanges = expanded
+        }
+
+        guard effectiveRanges.count >= 2 else {
             let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
             return [OCRBox(
                 text: trimmed,
@@ -294,8 +904,9 @@ enum ScheduleParserService {
             )]
         }
 
-        let tokens = tokenRanges.map { String(str[$0]) }
-        let looksLikeMultiCell = fallbackRect.width > 0.20
+        let tokens = effectiveRanges.map { String(str[$0]) }
+        let looksLikeMultiCell = forcedSplit
+            || fallbackRect.width > 0.20
             || tokens.filter({ weekdayOffset(from: $0) != nil || extractMonthDayDate(from: $0, reference: .now) != nil }).count >= 2
             || tokens.filter({ ShiftType.parse(from: $0).0 != .custom }).count >= 2
 
@@ -311,8 +922,8 @@ enum ScheduleParserService {
         }
 
         var rects: [CGRect] = []
-        rects.reserveCapacity(tokenRanges.count)
-        for range in tokenRanges {
+        rects.reserveCapacity(effectiveRanges.count)
+        for range in effectiveRanges {
             if let rectObs = try? candidate.boundingBox(for: range) {
                 rects.append(rectObs.boundingBox)
             } else {
@@ -321,7 +932,7 @@ enum ScheduleParserService {
         }
 
         let distinctMinXs = Set(rects.filter { $0.width > 0 }.map { Int(($0.minX * 1000).rounded()) })
-        if distinctMinXs.count >= tokenRanges.count {
+        if distinctMinXs.count >= effectiveRanges.count {
             return zip(tokens, rects).map { token, r in
                 OCRBox(
                     text: token,
@@ -334,9 +945,9 @@ enum ScheduleParserService {
         }
 
         // 回退：当整行宽度较大但 Vision 未给出分字坐标时，按字符位置比例切分 X 区间
-        if fallbackRect.width > 0.20 {
+        if fallbackRect.width > 0.16 || forcedSplit {
             let totalUTF16 = max(str.utf16.count, 1)
-            return zip(tokens, tokenRanges).map { token, range in
+            return zip(tokens, effectiveRanges).map { token, range in
                 let startOffset = str.utf16.distance(from: str.startIndex, to: range.lowerBound)
                 let endOffset = str.utf16.distance(from: str.startIndex, to: range.upperBound)
                 let t0 = CGFloat(startOffset) / CGFloat(totalUTF16)
@@ -766,18 +1377,85 @@ enum ScheduleParserService {
         }
     }
 
+    private static let orderedShiftSplitTokens: [String] = [
+        "正-分处方", "正－分处方", "正一分处方", "正分处方",
+        "摆药-艾办", "摆药－艾办", "摆药一艾办", "摆药艾办",
+        "加药-住院", "加药－住院", "加药一住院", "加药住院",
+        "01机-住院", "01机－住院", "01机一住院", "01机住院",
+        "早八点半",
+        "夜辅1", "夜辅2", "夜辅",
+        "调配", "调休", "公休", "年假", "请假",
+        "早班", "中班", "夜班",
+        "正1", "正2", "正3", "正4",
+        "中1", "中2", "中3",
+        "正", "夜", "下", "休"
+    ]
+
+    private static let knownCompoundShiftCodes: Set<String> = [
+        "正-分处方", "正－分处方", "正一分处方", "正分处方",
+        "早八点半", "早班", "中班", "夜班",
+        "摆药-艾办", "加药-住院", "01机-住院",
+        "调配", "调休", "公休", "年假", "请假",
+        "夜辅", "夜辅1", "夜辅2"
+    ]
+
+    private static func splitKnownShiftTokenRanges(in str: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var idx = str.startIndex
+        while idx < str.endIndex {
+            let ch = str[idx]
+            if ch.isWhitespace || ch == "|" || ch == "｜" || ch == "/" || ch == "," || ch == "，" {
+                idx = str.index(after: idx)
+                continue
+            }
+            if let matchedToken = orderedShiftSplitTokens.first(where: { str[idx...].hasPrefix($0) }) {
+                let end = str.index(idx, offsetBy: matchedToken.count)
+                ranges.append(idx..<end)
+                idx = end
+            } else {
+                return []
+            }
+        }
+        return ranges.count >= 2 ? ranges : []
+    }
+
+    private static func splitMergedShiftTokens(_ text: String) -> [String] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let wsParts = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if wsParts.count >= 2 && wsParts.allSatisfy({ ShiftType.parse(from: $0).0 != .custom }) {
+            var expanded: [String] = []
+            for part in wsParts {
+                let subRanges = splitKnownShiftTokenRanges(in: part)
+                if subRanges.count >= 2 {
+                    expanded.append(contentsOf: subRanges.map { String(part[$0]) })
+                } else {
+                    expanded.append(part)
+                }
+            }
+            return expanded
+        }
+        let ranges = splitKnownShiftTokenRanges(in: trimmed)
+        return ranges.map { String(trimmed[$0]) }
+    }
+
     private static func mergeCellFragments(_ existing: String, _ incoming: String) -> String {
         let a = existing.trimmingCharacters(in: .whitespacesAndNewlines)
         let b = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
         if a.isEmpty { return b }
         if b.isEmpty { return a }
 
-        // 若包含连字符或属于中文班次短词换行（如 “摆药-” + “艾办”，“01机-” + “住院”），直接拼接不留空格
-        if a.hasSuffix("-") || a.hasSuffix("－") || b.hasPrefix("-") {
+        // 仅在明确的连字符折行或已知复合班型词组拆分时无空格拼接，防止把相邻单元格或上下行误粘成“正休休休”
+        if a.hasSuffix("-") || a.hasSuffix("－") || b.hasPrefix("-") || b.hasPrefix("－") {
             return a + b
         }
         let combinedNoSpace = a + b
-        if ShiftType.parse(from: combinedNoSpace).0 != .custom && weekdayOffset(from: a) == nil {
+        if knownCompoundShiftCodes.contains(combinedNoSpace) {
+            return combinedNoSpace
+        }
+        if ["正", "中", "夜", "夜辅"].contains(a),
+           b.count == 1,
+           ["1", "2", "3", "4", "班", "辅"].contains(b) {
             return combinedNoSpace
         }
         return "\(a) \(b)"
@@ -811,14 +1489,16 @@ enum ScheduleParserService {
     }
 
     private static func cleanPersonName(_ raw: String) -> String {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let noiseSet = CharacterSet(charactersIn: "|｜:：·•.,，;；、-_/'\"\\")
+            .union(.whitespacesAndNewlines)
+        var text = raw.trimmingCharacters(in: noiseSet)
         guard !text.isEmpty else { return "" }
         // 去掉姓名开头可能黏连的序号前缀（如 "1.张三"、"02、李四"、"3 王五"）
         let pattern = #"^\d{1,2}[\.\、\s]+(.+)$"#
         if let regex = try? NSRegularExpression(pattern: pattern),
            let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
            let nameRange = Range(match.range(at: 1), in: text) {
-            text = String(text[nameRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            text = String(text[nameRange]).trimmingCharacters(in: noiseSet)
         }
         return text
     }

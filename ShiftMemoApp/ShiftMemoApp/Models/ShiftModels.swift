@@ -54,9 +54,9 @@ enum StaffCategory: String, Codable, CaseIterable, Identifiable {
 }
 
 /// 班型大类（严格按用户规则归类），同时在 ShiftEntry 中保留原始班型名称
-/// - 早班：正1、正2、正3、正4、正（所有包含“正”的）、摆药-艾办、调配、加药-住院、01机-住院
-/// - 中班：中1、中2、中3
-/// - 夜班：夜、下、所有带“夜辅”的
+/// - 早班：正1、正2、正3、正4、正、正-分处方、早八点半（所有包含“正”或“早”的）、摆药-艾办、调配、加药-住院、01机-住院
+/// - 中班：中1、中2、中3、中班
+/// - 夜班：夜、下、所有带“夜辅”的（“下”显示为“下”并归类为夜班，不解析为休息）
 /// - 休息：所有带“休”以及带“假”的
 enum ShiftType: String, Codable, CaseIterable, Identifiable {
     case morning = "早班"
@@ -103,13 +103,13 @@ enum ShiftType: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    /// 早班中不含“正”的固定班型代码
+    /// 早班中不含“正”/“早”的固定班型代码
     static let morningCodes: [String] = ["摆药-艾办", "调配", "加药-住院", "01机-住院"]
 
     /// 从排班表单元格文字识别班型大类，返回 (大类, 原始名称)
-    /// 判定优先级：休息 > 夜班 > 中班 > 早班，避免“夜辅”“调休”之类被误判
+    /// 判定优先级：下夜班("下") > 休息 > 夜班 > 中班 > 早班，避免“夜辅”“调休”之类被误判，且确保“下”不被当成“休”
     static func parse(from rawText: String) -> (ShiftType, String) {
-        // 统一去除空白、全角空格，并把全角横线/破折号归一为 "-"
+        // 统一去除空白、全角空格，把全角横线/破折号归一为 "-"，并剥离边线识别残留标点
         let trimmed = rawText
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\u{3000}", with: "")
@@ -117,29 +117,45 @@ enum ShiftType: String, Codable, CaseIterable, Identifiable {
             .replacingOccurrences(of: "—", with: "-")
             .replacingOccurrences(of: "–", with: "-")
         let compact = trimmed.replacingOccurrences(of: " ", with: "")
+        let borderNoise = CharacterSet(charactersIn: "|｜:：·•.,，;；'\"")
+        let cleaned = compact.trimmingCharacters(in: borderNoise)
 
-        // 1. 休息：所有带“休”以及带“假”的；空单元格 / 斜杠 / 横线 / 无 也视为休息
-        if compact.isEmpty || compact.contains("休") || compact.contains("假")
-            || compact == "/" || compact == "-" || compact == "--" || compact == "——" || compact == "无" {
-            return (.off, compact.isEmpty ? "休" : compact)
+        // 1. 夜班下夜（"下"）：优先于“休”判定，直接保留显示为“下”并归类到夜班（排除“下午休/下午假”）
+        if cleaned == "下"
+            || ["下休", "下/休", "下-休", "下(休)", "下（休）", "下夜", "下夜班", "下班"].contains(cleaned) {
+            return (.night, "下")
+        }
+        if cleaned.hasPrefix("下") && !cleaned.contains("午") && cleaned.count <= 3 {
+            return (.night, cleaned)
         }
 
-        // 2. 夜班：夜、下、所有带“夜辅”的（含“夜”即归夜班）
-        if compact == "下" || compact.contains("夜") {
-            return (.night, compact)
+        // 2. 休息：所有带“休”以及带“假”的；空单元格 / 斜杠 / 横线 / 无 也视为休息
+        if cleaned.isEmpty || cleaned.contains("休") || cleaned.contains("假")
+            || cleaned == "/" || cleaned == "-" || cleaned == "--" || cleaned == "无" {
+            return (.off, cleaned.isEmpty ? "休" : cleaned)
         }
 
-        // 3. 中班：中1、中2、中3（以“中”开头）
-        if compact.hasPrefix("中") {
-            return (.afternoon, compact)
+        // 3. 夜班：夜、所有带“夜辅”的（含“夜”即归夜班）
+        if cleaned.contains("夜") {
+            return (.night, cleaned)
         }
 
-        // 4. 早班：所有包含“正”的 + 固定代码（兼容 OCR 漏掉空格或连字符的情况）
-        let canonical = compact
+        // 4. 中班：中1、中2、中3、中班（以“中”开头）
+        if cleaned.hasPrefix("中") {
+            return (.afternoon, cleaned)
+        }
+
+        // 5. 早班：所有包含“正”或“早”的 + 固定代码（兼容 OCR 把连字符识别成“一”或漏掉连字符）
+        let canonical = cleaned
+            .replacingOccurrences(of: "正一分处方", with: "正-分处方")
+            .replacingOccurrences(of: "正分处方", with: "正-分处方")
             .replacingOccurrences(of: "摆药艾办", with: "摆药-艾办")
+            .replacingOccurrences(of: "摆药一艾办", with: "摆药-艾办")
             .replacingOccurrences(of: "加药住院", with: "加药-住院")
+            .replacingOccurrences(of: "加药一住院", with: "加药-住院")
             .replacingOccurrences(of: "01机住院", with: "01机-住院")
-        if canonical.contains("正") || morningCodes.contains(where: { canonical.contains($0) }) {
+            .replacingOccurrences(of: "01机一住院", with: "01机-住院")
+        if canonical.contains("正") || canonical.contains("早") || morningCodes.contains(where: { canonical.contains($0) }) {
             return (.morning, canonical)
         }
 
@@ -149,11 +165,12 @@ enum ShiftType: String, Codable, CaseIterable, Identifiable {
             .replacingOccurrences(of: "l", with: "1")
             .replacingOccurrences(of: "I", with: "1")
             .replacingOccurrences(of: "01机住院", with: "01机-住院")
+            .replacingOccurrences(of: "01机一住院", with: "01机-住院")
         if morningCodes.contains(where: { ocrFixed.contains($0) }) {
             return (.morning, ocrFixed)
         }
 
-        return (.custom, compact)
+        return (.custom, canonical)
     }
 }
 

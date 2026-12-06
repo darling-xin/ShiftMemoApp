@@ -14,7 +14,7 @@ struct ShiftBadge: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: compact ? 4 : 6) {
             Circle()
                 .fill(shiftType.badgeColor)
                 .frame(width: 6, height: 6)
@@ -23,16 +23,22 @@ struct ShiftBadge: View {
                 Text(rawLabel)
                     .font(compact ? .caption2.weight(.medium) : .caption.weight(.medium))
                     .foregroundStyle(AppTheme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(compact ? 0.72 : 1.0)
                 Text(shiftType.rawValue)
                     .font(compact ? .caption2 : .caption)
                     .foregroundStyle(AppTheme.textMuted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: compact, vertical: false)
             } else {
                 Text(shiftType.rawValue)
                     .font(compact ? .caption2.weight(.medium) : .caption.weight(.medium))
                     .foregroundStyle(AppTheme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(compact ? 0.75 : 1.0)
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, compact ? 6 : 8)
         .padding(.vertical, 4)
         .background(
             RoundedRectangle(cornerRadius: AppTheme.tagRadius, style: .continuous)
