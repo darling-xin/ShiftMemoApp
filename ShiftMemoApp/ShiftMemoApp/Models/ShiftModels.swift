@@ -118,8 +118,9 @@ enum ShiftType: String, Codable, CaseIterable, Identifiable {
             .replacingOccurrences(of: "–", with: "-")
         let compact = trimmed.replacingOccurrences(of: " ", with: "")
 
-        // 1. 休息：所有带“休”以及带“假”的；空单元格 / 斜杠也视为休息
-        if compact.isEmpty || compact.contains("休") || compact.contains("假") || compact == "/" || compact == "-" {
+        // 1. 休息：所有带“休”以及带“假”的；空单元格 / 斜杠 / 横线 / 无 也视为休息
+        if compact.isEmpty || compact.contains("休") || compact.contains("假")
+            || compact == "/" || compact == "-" || compact == "--" || compact == "——" || compact == "无" {
             return (.off, compact.isEmpty ? "休" : compact)
         }
 

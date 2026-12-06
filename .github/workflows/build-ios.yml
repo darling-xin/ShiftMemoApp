@@ -4,6 +4,8 @@ on:
   workflow_dispatch:
   push:
     branches: [ main ]
+  pull_request:
+    branches: [ main ]
 
 jobs:
   build:
@@ -51,13 +53,13 @@ jobs:
           mkdir -p Payload
           cp -R "$APP" Payload/
           # 侧载工具需要的是 zip 格式的 .ipa，Payload 目录必须在压缩包根层级
-          zip -qry ShiftMemoApp.ipa Payload
-          ls -lh ShiftMemoApp.ipa
+          zip -qry KyleDesk.ipa Payload
+          ls -lh KyleDesk.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: ShiftMemoApp-ipa
-          path: ShiftMemoApp.ipa
+          name: KyleDesk-ipa
+          path: KyleDesk.ipa
           if-no-files-found: error
           retention-days: 30

@@ -92,7 +92,7 @@ struct ScheduleImportView: View {
         } header: {
             Text("个人身份绑定")
         } footer: {
-            Text("绑定后，首页顶部会自动提取“我”当天与明天的班次，并在所属分组列表中标记。")
+            Text("绑定后，首页会自动展示“我”今日与明日班次，并在排班页列表中高亮突出。")
         }
     }
 
@@ -211,43 +211,132 @@ struct ScheduleImportView: View {
         "休", "请假"
     ]
 
+    private var previewPersonNames: [String] {
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for draft in parsedDrafts {
+            if seen.insert(draft.personName).inserted {
+                ordered.append(draft.personName)
+            }
+        }
+        return ordered
+    }
+
+    private var previewDates: [Date] {
+        Array(Set(parsedDrafts.map { calendar.startOfDay(for: $0.date) })).sorted()
+    }
+
+    private func draftIndex(personName: String, date: Date) -> Int? {
+        parsedDrafts.firstIndex {
+            $0.personName == personName && calendar.isDate($0.date, inSameDayAs: date)
+        }
+    }
+
+    private func weekdayShortLabel(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.dateFormat = "E"
+        return fmt.string(from: date)
+    }
+
+    private func monthDayLabel(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.dateFormat = "M/d"
+        return fmt.string(from: date)
+    }
+
     private var previewDraftsSection: some View {
-        Section {
-            ForEach(Array(parsedDrafts.prefix(14).enumerated()), id: \.element.id) { idx, draft in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(draft.personName)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(AppTheme.textPrimary)
-                        Text(draft.date, format: .dateTime.month().day().weekday())
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.textMuted)
+        let persons = previewPersonNames
+        let dates = previewDates
+
+        return Section {
+            ScrollView(.horizontal, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 0) {
+                    // 表头行：姓名 + 日期列
+                    HStack(spacing: 6) {
+                        Text("姓名")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppTheme.textSecondary)
+                            .frame(width: 72, alignment: .leading)
+
+                        ForEach(dates, id: \.self) { date in
+                            VStack(spacing: 1) {
+                                Text(weekdayShortLabel(date))
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(AppTheme.textPrimary)
+                                Text(monthDayLabel(date))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(AppTheme.textMuted)
+                            }
+                            .frame(width: 76)
+                        }
                     }
-                    Spacer()
-                    Menu {
-                        ForEach(previewCorrectionCodes, id: \.self) { code in
-                            Button(code) {
-                                let (newType, newLabel) = ShiftType.parse(from: code)
-                                parsedDrafts[idx].shiftType = newType
-                                parsedDrafts[idx].rawShiftLabel = newLabel
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 8)
+                    .background(AppTheme.raised)
+
+                    Divider()
+                        .overlay(AppTheme.hairline)
+
+                    // 人员与每日班次二维矩阵
+                    ForEach(Array(persons.enumerated()), id: \.element) { rowIdx, personName in
+                        let isMe = !myStaffName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && (personName == myStaffName || personName.contains(myStaffName))
+
+                        HStack(spacing: 6) {
+                            Text(personName)
+                                .font(.caption.weight(isMe ? .bold : .medium))
+                                .foregroundStyle(isMe ? AppTheme.accent : AppTheme.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .frame(width: 72, alignment: .leading)
+
+                            ForEach(dates, id: \.self) { date in
+                                if let idx = draftIndex(personName: personName, date: date) {
+                                    let draft = parsedDrafts[idx]
+                                    Menu {
+                                        ForEach(previewCorrectionCodes, id: \.self) { code in
+                                            Button(code) {
+                                                let (newType, newLabel) = ShiftType.parse(from: code)
+                                                parsedDrafts[idx].shiftType = newType
+                                                parsedDrafts[idx].rawShiftLabel = newLabel
+                                            }
+                                        }
+                                    } label: {
+                                        ShiftBadge(
+                                            shiftType: draft.shiftType,
+                                            rawLabel: draft.rawShiftLabel,
+                                            compact: true
+                                        )
+                                        .frame(width: 76)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else {
+                                    Text("-")
+                                        .font(.caption2)
+                                        .foregroundStyle(AppTheme.textMuted)
+                                        .frame(width: 76)
+                                }
                             }
                         }
-                    } label: {
-                        HStack(spacing: 4) {
-                            ShiftBadge(shiftType: draft.shiftType, rawLabel: draft.rawShiftLabel, compact: true)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption2)
-                                .foregroundStyle(AppTheme.textMuted)
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, 8)
+                        .background(isMe ? AppTheme.accent.opacity(0.08) : Color.clear)
+
+                        if rowIdx < persons.count - 1 {
+                            Divider()
+                                .overlay(AppTheme.hairline)
                         }
                     }
                 }
+                .clipShape(RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous)
+                        .strokeBorder(AppTheme.hairline, lineWidth: 1)
+                )
             }
-
-            if parsedDrafts.count > 14 {
-                Text("还有 \(parsedDrafts.count - 14) 条记录将一并保存…")
-                    .font(.caption)
-                    .foregroundStyle(AppTheme.textMuted)
-            }
+            .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
 
             Button {
                 commitDrafts()
@@ -257,9 +346,9 @@ struct ScheduleImportView: View {
             }
             .liquidGlassProminentAction()
         } header: {
-            Text("解析预览（共 \(parsedDrafts.count) 条 · 确认后覆盖该组本周数据）")
+            Text("解析预览（共 \(persons.count) 人 · \(parsedDrafts.count) 条 · 点任意格可微调）")
         } footer: {
-            Text("点击右侧班型标签可对单条识别结果进行微调。")
+            Text("表格已按二维列对齐解析；左右滑动核对每天班次，点击任意班次标签即可微调。")
         }
     }
 
@@ -278,15 +367,20 @@ struct ScheduleImportView: View {
             guard let image = UIImage(data: data) else {
                 throw ScheduleParseError.imageDecodingFailed
             }
-            let (drafts, recognizedTable) = try await ScheduleParserService.parseImage(
+            let result = try await ScheduleParserService.parseImage(
                 image,
                 category: selectedCategory,
                 weekStartDate: weekStartDate
             )
-            rawTableText = recognizedTable
-            parsedDrafts = drafts
-            if drafts.isEmpty {
+            if let detectedStart = result.detectedWeekStart {
+                weekStartDate = detectedStart
+            }
+            rawTableText = result.rawRecognizedTable
+            parsedDrafts = result.drafts
+            if result.drafts.isEmpty {
                 errorMessage = ScheduleParseError.noRecognizedRows.localizedDescription
+            } else {
+                statusMessage = "\(result.recognitionMethod) · \(result.personCount) 人共 \(result.drafts.count) 条"
             }
             #else
             throw ScheduleParseError.visionUnavailable
@@ -306,7 +400,8 @@ struct ScheduleImportView: View {
         if drafts.isEmpty {
             errorMessage = ScheduleParseError.noRecognizedRows.localizedDescription
         } else {
-            statusMessage = "成功解析 \(drafts.count) 条"
+            let persons = Set(drafts.map(\.personName)).count
+            statusMessage = "成功解析 \(persons) 人共 \(drafts.count) 条"
         }
     }
 
