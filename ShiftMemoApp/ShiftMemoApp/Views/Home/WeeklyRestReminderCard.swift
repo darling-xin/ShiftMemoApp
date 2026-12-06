@@ -249,7 +249,6 @@ struct WeeklyRestReminderCard: View {
         return AppTheme.textMuted
     }
 
-    @ViewBuilder
     private func summaryBadge(text: String, style: BadgeStyle) -> some View {
         let fg: Color
         let bg: Color
@@ -278,7 +277,7 @@ struct WeeklyRestReminderCard: View {
             border = AppTheme.hairline
         }
 
-        Text(text)
+        return Text(text)
             .font(.caption.weight(.semibold).monospacedDigit())
             .foregroundStyle(fg)
             .contentTransition(.numericText())
