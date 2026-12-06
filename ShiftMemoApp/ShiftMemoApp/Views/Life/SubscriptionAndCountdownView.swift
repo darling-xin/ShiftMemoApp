@@ -4,6 +4,7 @@ import SwiftData
 /// 订阅统计（方形卡片 + 到期提醒）与生日/自定义图标倒计时视图
 struct SubscriptionAndCountdownView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Query(sort: \SubscriptionItem.nextBillingDate) private var subscriptions: [SubscriptionItem]
     @Query(sort: \CountdownEvent.targetDate) private var countdowns: [CountdownEvent]
 
@@ -12,6 +13,7 @@ struct SubscriptionAndCountdownView: View {
     @State private var selectedSubscription: SubscriptionItem?
     @State private var editingSubscription: SubscriptionItem?
     @State private var editingCountdown: CountdownEvent?
+    @State private var renewFeedbackTrigger: Int = 0
 
     private let twoColumnGrid = [
         GridItem(.flexible(), spacing: 12),
@@ -54,10 +56,12 @@ struct SubscriptionAndCountdownView: View {
                     } else {
                         LazyVGrid(columns: twoColumnGrid, spacing: 12) {
                             ForEach(subscriptions) { sub in
-                                subscriptionSquareCard(sub)
-                                    .onTapGesture {
-                                        selectedSubscription = sub
-                                    }
+                                Button {
+                                    selectedSubscription = sub
+                                } label: {
+                                    subscriptionSquareCard(sub)
+                                }
+                                .buttonStyle(.tactileCard)
                             }
                         }
                     }
@@ -76,23 +80,25 @@ struct SubscriptionAndCountdownView: View {
                     } else {
                         LazyVGrid(columns: twoColumnGrid, spacing: 12) {
                             ForEach(sortedCountdowns) { event in
-                                countdownSquareCard(event)
-                                    .onTapGesture {
+                                Button {
+                                    editingCountdown = event
+                                } label: {
+                                    countdownSquareCard(event)
+                                }
+                                .buttonStyle(.tactileCard)
+                                .contextMenu {
+                                    Button {
                                         editingCountdown = event
+                                    } label: {
+                                        Label("编辑倒计时", systemImage: "pencil")
                                     }
-                                    .contextMenu {
-                                        Button {
-                                            editingCountdown = event
-                                        } label: {
-                                            Label("编辑倒计时", systemImage: "pencil")
-                                        }
-                                        Button(role: .destructive) {
-                                            ReminderScheduler.cancelCountdown(id: event.id)
-                                            modelContext.delete(event)
-                                        } label: {
-                                            Label("删除倒计时", systemImage: "trash")
-                                        }
+                                    Button(role: .destructive) {
+                                        ReminderScheduler.cancelCountdown(id: event.id)
+                                        modelContext.delete(event)
+                                    } label: {
+                                        Label("删除倒计时", systemImage: "trash")
                                     }
+                                }
                             }
                         }
                     }
@@ -129,8 +135,11 @@ struct SubscriptionAndCountdownView: View {
             ) {
                 if let sub = selectedSubscription {
                     Button("已续费（顺延下一周期）") {
-                        sub.advanceToNextCycle()
+                        withAnimation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion)) {
+                            sub.advanceToNextCycle()
+                        }
                         ReminderScheduler.schedule(sub)
+                        renewFeedbackTrigger += 1
                         selectedSubscription = nil
                     }
                     Button("编辑订阅") {
@@ -156,6 +165,7 @@ struct SubscriptionAndCountdownView: View {
                     Text("¥\(Int(sub.price.rounded())) / \(sub.cycle.rawValue) · 下次扣费 \(sub.nextBillingDate.formatted(date: .abbreviated, time: .omitted))")
                 }
             }
+            .sensoryFeedback(.success, trigger: renewFeedbackTrigger)
         }
     }
 
@@ -197,6 +207,7 @@ struct SubscriptionAndCountdownView: View {
             Text(value)
                 .font(.headline.weight(.semibold).monospacedDigit())
                 .foregroundStyle(accent)
+                .contentTransition(.numericText())
         }
         .frame(maxWidth: .infinity)
     }
@@ -212,12 +223,15 @@ struct SubscriptionAndCountdownView: View {
                     .foregroundStyle(AppTheme.textMuted)
             }
             Spacer()
-            Button(actionTitle, action: action)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(AppTheme.accent)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .liquidGlassControl(cornerRadius: AppTheme.controlRadius)
+            Button(action: action) {
+                Text(actionTitle)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(AppTheme.accent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .liquidGlassControl(cornerRadius: AppTheme.controlRadius)
+            }
+            .buttonStyle(.tactileControl)
         }
     }
 
@@ -242,6 +256,7 @@ struct SubscriptionAndCountdownView: View {
                 Text(days < 0 ? "超期 \(-days) 天" : (days == 0 ? "今日到期" : "剩 \(days) 天"))
                     .font(.caption2.weight(.medium).monospacedDigit())
                     .foregroundStyle(highlightAlert ? AppTheme.onSemanticFill : AppTheme.textMuted)
+                    .contentTransition(.numericText())
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(
@@ -328,6 +343,7 @@ struct SubscriptionAndCountdownView: View {
                     Text("\(days)")
                         .font(.title2.weight(.semibold).monospacedDigit())
                         .foregroundStyle(isNear ? AppTheme.accent : AppTheme.textPrimary)
+                        .contentTransition(.numericText())
                     Text("天")
                         .font(.caption)
                         .foregroundStyle(AppTheme.textMuted)
@@ -430,7 +446,7 @@ private struct AddSubscriptionSheet: View {
                                     )
                                     .foregroundStyle(selected ? AppTheme.onAccent : AppTheme.textPrimary)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.tactileControl)
                         }
                     }
                     .padding(.vertical, 4)
@@ -451,7 +467,7 @@ private struct AddSubscriptionSheet: View {
                                                 .padding(-3)
                                         )
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.tactileControl)
                                 .accessibilityLabel(p.label)
                             }
                         }
@@ -591,7 +607,7 @@ private struct AddCountdownSheet: View {
                                     )
                                     .foregroundStyle(selected ? AppTheme.onAccent : AppTheme.textPrimary)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.tactileControl)
                         }
                     }
                     .padding(.vertical, 4)
@@ -612,7 +628,7 @@ private struct AddCountdownSheet: View {
                                                 .padding(-3)
                                         )
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.tactileControl)
                                 .accessibilityLabel(p.label)
                             }
                         }

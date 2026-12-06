@@ -10,6 +10,7 @@ struct WishlistHubView: View {
         var id: String { rawValue }
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedSection: SubSection = .media
 
     var body: some View {
@@ -24,6 +25,8 @@ struct WishlistHubView: View {
                     PlacesWishlistView()
                 }
             }
+            .animation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion), value: selectedSection)
+            .sensoryFeedback(.selection, trigger: selectedSection)
             .safeAreaInset(edge: .top, spacing: 0) {
                 // Apple HIG：悬浮分段控制栏置于 Liquid Glass 控制层，内容在下方滚过
                 Picker("生活备忘模块", selection: $selectedSection) {

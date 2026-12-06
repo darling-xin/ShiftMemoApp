@@ -17,6 +17,11 @@ struct ScheduleImportView: View {
     @AppStorage("myStaffName") private var myStaffName: String = "林默"
     @AppStorage("myStaffCategory") private var myCategoryRaw: String = StaffCategory.thirdParty.rawValue
 
+    private enum PendingDeleteScope: Equatable {
+        case selectedWeek
+        case all
+    }
+
     @State private var selectedCategory: StaffCategory = .thirdParty
     @State private var weekStartDate: Date = Self.defaultWeekStart()
     @State private var rawTableText: String = ""
@@ -25,6 +30,9 @@ struct ScheduleImportView: View {
     @State private var isRecognizing: Bool = false
     @State private var statusMessage: String?
     @State private var errorMessage: String?
+    @State private var pendingDeleteScope: PendingDeleteScope? = nil
+    @State private var saveSuccessTrigger: Int = 0
+    @State private var deleteFeedbackTrigger: Int = 0
 
     private let calendar = Calendar.mondayFirst
 
@@ -44,6 +52,8 @@ struct ScheduleImportView: View {
             if !parsedDrafts.isEmpty {
                 previewDraftsSection
             }
+
+            scheduleDataManagementSection
         }
         .navigationTitle("三表导入与设置")
         .navigationBarTitleDisplayMode(.inline)
@@ -52,6 +62,27 @@ struct ScheduleImportView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
+            }
+
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button(role: .destructive) {
+                        pendingDeleteScope = .selectedWeek
+                    } label: {
+                        Label(selectedWeekActionTitle, systemImage: "calendar.badge.minus")
+                    }
+                    .disabled(selectedWeekEntries.isEmpty)
+
+                    Button(role: .destructive) {
+                        pendingDeleteScope = .all
+                    } label: {
+                        Label("删除全部排班数据", systemImage: "trash")
+                    }
+                    .disabled(allEntries.isEmpty)
+                } label: {
+                    Label("清理排班", systemImage: "trash")
+                }
+                .disabled(allEntries.isEmpty)
             }
         }
         .onAppear {
@@ -69,6 +100,44 @@ struct ScheduleImportView: View {
         } message: {
             Text(errorMessage ?? "")
         }
+        .confirmationDialog(
+            deleteConfirmationTitle,
+            isPresented: Binding(
+                get: { pendingDeleteScope != nil },
+                set: { if !$0 { pendingDeleteScope = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let scope = pendingDeleteScope {
+                switch scope {
+                case .selectedWeek:
+                    Button("删除该周全部 \(selectedWeekEntries.count) 条排班", role: .destructive) {
+                        deleteSelectedWeekSchedules()
+                        pendingDeleteScope = nil
+                    }
+                case .all:
+                    Button("清空全部 \(allEntries.count) 条排班", role: .destructive) {
+                        deleteAllSchedules()
+                        pendingDeleteScope = nil
+                    }
+                }
+                Button("取消", role: .cancel) {
+                    pendingDeleteScope = nil
+                }
+            }
+        } message: {
+            if let scope = pendingDeleteScope {
+                switch scope {
+                case .selectedWeek:
+                    Text("将删除 \(selectedWeekRangeText) 全部 3 个分组共 \(selectedWeekEntries.count) 条排班记录，删除后无法恢复。")
+                case .all:
+                    Text("将清空本地所有周共 \(allEntries.count) 条排班记录与导入批次，订阅倒数和心愿清单不受影响，删除后无法恢复。")
+                }
+            }
+        }
+        .sensoryFeedback(.success, trigger: saveSuccessTrigger)
+        .sensoryFeedback(.warning, trigger: deleteFeedbackTrigger)
+        .sensoryFeedback(.selection, trigger: selectedCategory)
     }
 
     // MARK: - Sections
@@ -352,6 +421,94 @@ struct ScheduleImportView: View {
         }
     }
 
+    private var scheduleDataManagementSection: some View {
+        Section {
+            Button(role: .destructive) {
+                pendingDeleteScope = .selectedWeek
+            } label: {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(selectedWeekActionTitle, systemImage: "calendar.badge.minus")
+                            .foregroundStyle(selectedWeekEntries.isEmpty ? AppTheme.textMuted : AppTheme.danger)
+                        Text(selectedWeekRangeText)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(AppTheme.textMuted)
+                    }
+                    Spacer()
+                    Text("共 \(selectedWeekEntries.count) 条")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(AppTheme.textMuted)
+                }
+            }
+            .disabled(selectedWeekEntries.isEmpty)
+
+            Button(role: .destructive) {
+                pendingDeleteScope = .all
+            } label: {
+                HStack(spacing: 12) {
+                    Label("删除全部排班数据", systemImage: "trash")
+                        .foregroundStyle(allEntries.isEmpty ? AppTheme.textMuted : AppTheme.danger)
+                    Spacer()
+                    Text("共 \(allEntries.count) 条")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(AppTheme.textMuted)
+                }
+            }
+            .disabled(allEntries.isEmpty)
+        } header: {
+            Text("排班数据管理")
+        } footer: {
+            Text("仅清空排班表与导入批次记录，不会影响订阅倒数、心愿清单等其他数据。")
+        }
+    }
+
+    // MARK: - Week Range & Deletion Helpers
+
+    private var normalizedWeekStart: Date {
+        calendar.startOfMondayWeek(for: weekStartDate)
+    }
+
+    private var selectedWeekEnd: Date {
+        calendar.date(byAdding: .day, value: 7, to: normalizedWeekStart) ?? normalizedWeekStart
+    }
+
+    private var isSelectedWeekCurrentWeek: Bool {
+        calendar.isDate(normalizedWeekStart, inSameDayAs: calendar.startOfMondayWeek(for: .now))
+    }
+
+    private var selectedWeekEntries: [ShiftEntry] {
+        allEntries.filter { $0.date >= normalizedWeekStart && $0.date < selectedWeekEnd }
+    }
+
+    private var selectedWeekBatches: [WeeklyImportBatch] {
+        batches.filter { $0.weekStartDate >= normalizedWeekStart && $0.weekStartDate < selectedWeekEnd }
+    }
+
+    private var selectedWeekRangeText: String {
+        let start = normalizedWeekStart
+        let end = calendar.date(byAdding: .day, value: 6, to: start) ?? start
+        let m1 = calendar.component(.month, from: start)
+        let d1 = calendar.component(.day, from: start)
+        let m2 = calendar.component(.month, from: end)
+        let d2 = calendar.component(.day, from: end)
+        return "\(m1)月\(d1)日—\(m2)月\(d2)日"
+    }
+
+    private var selectedWeekActionTitle: String {
+        isSelectedWeekCurrentWeek ? "删除本周排班数据" : "删除所选周排班数据"
+    }
+
+    private var deleteConfirmationTitle: String {
+        switch pendingDeleteScope {
+        case .selectedWeek:
+            return "删除\(isSelectedWeekCurrentWeek ? "本周" : "所选周")排班数据"
+        case .all:
+            return "删除全部排班数据"
+        case nil:
+            return ""
+        }
+    }
+
     // MARK: - Actions
 
     private func handlePickedPhoto(_ item: PhotosPickerItem) async {
@@ -447,19 +604,50 @@ struct ScheduleImportView: View {
             entryCount: parsedDrafts.count
         )
         modelContext.insert(batch)
+        SampleDataSeeder.markSchedulesSeededOrManaged()
+        try? modelContext.save()
 
         statusMessage = "已保存 \(selectedCategory.rawValue) 共 \(parsedDrafts.count) 条排班"
         parsedDrafts = []
         rawTableText = ""
+        saveSuccessTrigger += 1
 
         if isModal {
             dismiss()
         }
     }
 
+    private func deleteSelectedWeekSchedules() {
+        let deletedCount = selectedWeekEntries.count
+        for entry in selectedWeekEntries {
+            modelContext.delete(entry)
+        }
+        for batch in selectedWeekBatches {
+            modelContext.delete(batch)
+        }
+        SampleDataSeeder.markSchedulesSeededOrManaged()
+        try? modelContext.save()
+        deleteFeedbackTrigger += 1
+        statusMessage = "已删除\(isSelectedWeekCurrentWeek ? "本周" : "所选周")共 \(deletedCount) 条排班"
+    }
+
+    private func deleteAllSchedules() {
+        let deletedCount = allEntries.count
+        for entry in allEntries {
+            modelContext.delete(entry)
+        }
+        for batch in batches {
+            modelContext.delete(batch)
+        }
+        SampleDataSeeder.markSchedulesSeededOrManaged()
+        try? modelContext.save()
+        deleteFeedbackTrigger += 1
+        statusMessage = "已清空全部 \(deletedCount) 条排班数据"
+    }
+
     private func countEntriesForWeek(category: StaffCategory) -> Int {
-        let start = calendar.startOfDay(for: weekStartDate)
-        let end = calendar.date(byAdding: .day, value: 7, to: start) ?? start
+        let start = normalizedWeekStart
+        let end = selectedWeekEnd
         return allEntries.filter {
             $0.category == category && $0.date >= start && $0.date < end
         }.count

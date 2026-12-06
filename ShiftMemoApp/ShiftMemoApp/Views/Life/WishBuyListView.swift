@@ -96,6 +96,7 @@ final class WishBuyGroupManager {
 /// 想买清单：支持自由删除/管理分组标签、预计价格汇总统计、单主色占比条、已购/待购切换
 struct WishBuyListView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Query(sort: \WishBuyItem.createdAt, order: .reverse) private var items: [WishBuyItem]
 
     @State private var groupManager = WishBuyGroupManager.shared
@@ -104,6 +105,7 @@ struct WishBuyListView: View {
     @State private var showingAddSheet: Bool = false
     @State private var showingManageGroupsSheet: Bool = false
     @State private var editingItem: WishBuyItem?
+    @State private var toggleFeedbackTrigger: Int = 0
 
     // 分组标签长按上下文菜单的删除/重命名状态
     @State private var groupPendingDelete: String?
@@ -186,19 +188,21 @@ struct WishBuyListView: View {
                                 let isManaged = group != "全部" && group != "未分组"
 
                                 Button {
-                                    withAnimation(.snappy) { selectedGroup = group }
+                                    withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
+                                        selectedGroup = group
+                                    }
                                 } label: {
                                     Text(group)
                                         .font(.caption.weight(.medium))
                                         .foregroundStyle(active ? AppTheme.onAccent : AppTheme.textPrimary)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 8)
+                                        .liquidGlassControl(
+                                            cornerRadius: AppTheme.controlRadius,
+                                            tintColor: active ? AppTheme.accentFill : nil
+                                        )
                                 }
-                                .buttonStyle(.plain)
-                                .liquidGlassControl(
-                                    cornerRadius: AppTheme.controlRadius,
-                                    tintColor: active ? AppTheme.accentFill : nil
-                                )
+                                .buttonStyle(.tactileControl)
                                 .contextMenu {
                                     if isManaged {
                                         Button {
@@ -230,9 +234,9 @@ struct WishBuyListView: View {
                                 .foregroundStyle(AppTheme.textSecondary)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
+                                .liquidGlassControl(cornerRadius: AppTheme.controlRadius)
                             }
-                            .buttonStyle(.plain)
-                            .liquidGlassControl(cornerRadius: AppTheme.controlRadius)
+                            .buttonStyle(.tactileControl)
                         }
                         .padding(.vertical, 4)
                     }
@@ -277,6 +281,7 @@ struct WishBuyListView: View {
                             Text("小计 ¥\(Int(section.subtotal.rounded()))")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(AppTheme.textMuted)
+                                .contentTransition(.numericText())
                         }
                     }
                 }
@@ -307,6 +312,9 @@ struct WishBuyListView: View {
                 }
             }
         }
+        .sensoryFeedback(.selection, trigger: selectedGroup)
+        .sensoryFeedback(.selection, trigger: showPurchased)
+        .sensoryFeedback(.impact(weight: .light), trigger: toggleFeedbackTrigger)
         .sheet(isPresented: $showingAddSheet) {
             AddWishBuySheet(
                 existingGroups: groupManager.groups,
@@ -371,7 +379,7 @@ struct WishBuyListView: View {
     private func requestDeleteGroup(_ group: String) {
         let count = items.filter { $0.groupName == group }.count
         if count == 0 {
-            withAnimation(.snappy) {
+            withAnimation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion)) {
                 groupManager.remove(group)
                 if selectedGroup == group {
                     selectedGroup = "全部"
@@ -384,7 +392,7 @@ struct WishBuyListView: View {
     }
 
     private func deleteGroupOnly(_ group: String) {
-        withAnimation(.snappy) {
+        withAnimation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion)) {
             for item in items where item.groupName == group {
                 item.groupName = "未分组"
             }
@@ -397,7 +405,7 @@ struct WishBuyListView: View {
     }
 
     private func deleteGroupAndItems(_ group: String) {
-        withAnimation(.snappy) {
+        withAnimation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion)) {
             for item in items where item.groupName == group {
                 modelContext.delete(item)
             }
@@ -412,7 +420,7 @@ struct WishBuyListView: View {
     private func applyGroupRename(from oldName: String, to rawNewName: String) {
         let trimmed = rawNewName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != "全部", trimmed != "未分组" else { return }
-        withAnimation(.snappy) {
+        withAnimation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion)) {
             groupManager.rename(from: oldName, to: trimmed)
             for item in items where item.groupName == oldName {
                 item.groupName = trimmed
@@ -435,6 +443,7 @@ struct WishBuyListView: View {
                     Text("¥\(Int(pendingTotalPrice.rounded()))")
                         .font(.headline.weight(.semibold).monospacedDigit())
                         .foregroundStyle(AppTheme.accent)
+                        .contentTransition(.numericText())
                 }
                 .frame(maxWidth: .infinity)
 
@@ -449,6 +458,7 @@ struct WishBuyListView: View {
                     Text("¥\(Int(currentViewTotalPrice.rounded()))")
                         .font(.headline.weight(.semibold).monospacedDigit())
                         .foregroundStyle(AppTheme.textPrimary)
+                        .contentTransition(.numericText())
                 }
                 .frame(maxWidth: .infinity)
 
@@ -463,6 +473,7 @@ struct WishBuyListView: View {
                     Text("¥\(Int(purchasedTotalPrice.rounded()))")
                         .font(.headline.weight(.semibold).monospacedDigit())
                         .foregroundStyle(AppTheme.textPrimary)
+                        .contentTransition(.numericText())
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -481,6 +492,7 @@ struct WishBuyListView: View {
                                     .frame(width: max(usableWidth * ratio, 4), height: 8)
                             }
                         }
+                        .animation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion), value: pendingTotalPrice)
                     }
                     .frame(height: 8)
 
@@ -507,18 +519,22 @@ struct WishBuyListView: View {
     }
 
     private func buyRow(_ item: WishBuyItem) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 6) {
             Button {
-                withAnimation(.snappy) {
+                withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
                     item.isPurchased.toggle()
                     item.purchasedAt = item.isPurchased ? .now : nil
                 }
+                toggleFeedbackTrigger += 1
             } label: {
                 Image(systemName: item.isPurchased ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
                     .foregroundStyle(item.isPurchased ? AppTheme.accent : AppTheme.textMuted)
+                    .symbolEffect(.bounce, value: item.isPurchased)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.tactileControl)
 
             Button {
                 editingItem = item
@@ -544,7 +560,7 @@ struct WishBuyListView: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.tactileCard)
         }
         .padding(.vertical, 4)
     }

@@ -419,6 +419,7 @@ enum AppTheme {
 // MARK: - 主题选择器组件（首页工具栏弹窗 & 「导入与我」设置页共用）
 
 struct ThemePaletteSelectorContent: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable private var manager = ThemeManager.shared
 
     private let columns = [
@@ -451,7 +452,7 @@ struct ThemePaletteSelectorContent: View {
                     ForEach(ThemePalette.allCases) { item in
                         let isSelected = manager.palette == item
                         Button {
-                            withAnimation(.snappy(duration: 0.2)) {
+                            withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
                                 manager.palette = item
                             }
                         } label: {
@@ -471,6 +472,7 @@ struct ThemePaletteSelectorContent: View {
                                         Image(systemName: "checkmark.circle.fill")
                                             .font(.subheadline)
                                             .foregroundStyle(AppTheme.accent)
+                                            .transition(reduceMotion ? .opacity : .scale(scale: 0.7).combined(with: .opacity))
                                     }
                                 }
 
@@ -509,11 +511,13 @@ struct ThemePaletteSelectorContent: View {
                                     )
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.tactileCard)
                     }
                 }
             }
         }
+        .sensoryFeedback(.selection, trigger: manager.palette)
+        .sensoryFeedback(.selection, trigger: manager.appearance)
     }
 }
 

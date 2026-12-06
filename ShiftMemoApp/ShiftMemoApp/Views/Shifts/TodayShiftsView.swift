@@ -8,6 +8,7 @@ import SwiftData
 /// 4. 右上角保留「导入与设置」入口
 struct TodayShiftsView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Query(sort: \ShiftEntry.date) private var allEntries: [ShiftEntry]
 
     @AppStorage("myStaffName") private var myStaffName: String = "林默"
@@ -18,6 +19,7 @@ struct TodayShiftsView: View {
     @State private var selectedShiftFilter: ShiftType? = nil
     @State private var showingImportSheet: Bool = false
     @State private var editingEntry: ShiftEntry?
+    @Namespace private var shiftStripNamespace
 
     private let calendar = Calendar.mondayFirst
 
@@ -92,6 +94,9 @@ struct TodayShiftsView: View {
             .sheet(item: $editingEntry) { entry in
                 QuickEditShiftSheet(entry: entry)
             }
+            .sensoryFeedback(.selection, trigger: selectedDate)
+            .sensoryFeedback(.selection, trigger: selectedShiftFilter)
+            .sensoryFeedback(.impact(weight: .light), trigger: hideOffStaff)
         }
     }
 
@@ -102,25 +107,31 @@ struct TodayShiftsView: View {
             HStack(spacing: 8) {
                 Button {
                     if let prev = calendar.date(byAdding: .day, value: -7, to: selectedDate) {
-                        withAnimation(.snappy) { selectedDate = prev }
+                        withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
+                            selectedDate = prev
+                        }
                     }
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(AppTheme.textSecondary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 40, height: 36)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tactileControl)
 
                 Spacer()
 
                 Text(weekRangeTitle)
                     .font(.caption.weight(.medium).monospacedDigit())
                     .foregroundStyle(AppTheme.textSecondary)
+                    .contentTransition(.numericText())
 
                 if calendar.startOfMondayWeek(for: selectedDate) != calendar.startOfMondayWeek(for: today) {
                     Button("回本周") {
-                        withAnimation(.snappy) { selectedDate = today }
+                        withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
+                            selectedDate = today
+                        }
                     }
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(AppTheme.accent)
@@ -130,31 +141,35 @@ struct TodayShiftsView: View {
                         RoundedRectangle(cornerRadius: AppTheme.tagRadius, style: .continuous)
                             .fill(AppTheme.raised)
                     )
+                    .buttonStyle(.tactileControl)
                 }
 
                 Spacer()
 
                 Button {
                     if let next = calendar.date(byAdding: .day, value: 7, to: selectedDate) {
-                        withAnimation(.snappy) { selectedDate = next }
+                        withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
+                            selectedDate = next
+                        }
                     }
                 } label: {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(AppTheme.textSecondary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 40, height: 36)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tactileControl)
             }
 
             HStack(spacing: 8) {
-                ForEach(weekDates, id: \.self) { date in
+                ForEach(Array(weekDates.enumerated()), id: \.offset) { _, date in
                     let isSelected = calendar.isDate(date, inSameDayAs: selectedDate)
                     let isToday = calendar.isDateInToday(date)
                     let myShift = findMyEntry(on: date)?.shiftType
 
                     Button {
-                        withAnimation(.snappy(duration: 0.2)) {
+                        withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
                             selectedDate = date
                         }
                     } label: {
@@ -166,6 +181,7 @@ struct TodayShiftsView: View {
                             Text("\(calendar.component(.day, from: date))")
                                 .font(.callout.weight(.medium).monospacedDigit())
                                 .foregroundStyle(isSelected ? AppTheme.onAccent : AppTheme.textPrimary)
+                                .contentTransition(.numericText())
 
                             ZStack {
                                 if isSelected && myShift != nil {
@@ -180,16 +196,27 @@ struct TodayShiftsView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 64)
-                        .background(
-                            RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous)
-                                .fill(isSelected ? AppTheme.accentFill : AppTheme.card)
-                        )
+                        .background {
+                            if isSelected {
+                                if reduceMotion {
+                                    RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous)
+                                        .fill(AppTheme.accentFill)
+                                } else {
+                                    RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous)
+                                        .fill(AppTheme.accentFill)
+                                        .matchedGeometryEffect(id: "selectedDayPill", in: shiftStripNamespace)
+                                }
+                            } else {
+                                RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous)
+                                    .fill(AppTheme.card)
+                            }
+                        }
                         .overlay(
                             RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous)
                                 .strokeBorder(isSelected ? Color.clear : AppTheme.hairline, lineWidth: 1)
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tactileControl)
                 }
             }
         }
@@ -209,10 +236,12 @@ struct TodayShiftsView: View {
                 Text(selectedDateTitle)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(AppTheme.textPrimary)
+                    .contentTransition(.numericText())
                 Spacer()
                 Text("共 \(selectedDayEntries.filter { $0.shiftType.isWorking }.count) 人在岗")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(AppTheme.textMuted)
+                    .contentTransition(.numericText())
             }
 
             // 控制层使用 Liquid Glass 容器承载筛选按钮
@@ -225,7 +254,7 @@ struct TodayShiftsView: View {
                         }
 
                         Button {
-                            withAnimation(.snappy) {
+                            withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
                                 hideOffStaff.toggle()
                             }
                         } label: {
@@ -238,9 +267,9 @@ struct TodayShiftsView: View {
                             .foregroundStyle(hideOffStaff ? AppTheme.textPrimary : AppTheme.accent)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
+                            .liquidGlassControl(cornerRadius: AppTheme.controlRadius)
                         }
-                        .buttonStyle(.plain)
-                        .liquidGlassControl(cornerRadius: AppTheme.controlRadius)
+                        .buttonStyle(.tactileControl)
                     }
                     .padding(.vertical, 2)
                 }
@@ -251,7 +280,7 @@ struct TodayShiftsView: View {
     private func filterChip(title: String, shift: ShiftType?) -> some View {
         let isSelected = selectedShiftFilter == shift
         return Button {
-            withAnimation(.snappy) {
+            withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
                 selectedShiftFilter = shift
             }
         } label: {
@@ -267,12 +296,12 @@ struct TodayShiftsView: View {
             .foregroundStyle(isSelected ? AppTheme.onAccent : AppTheme.textPrimary)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+            .liquidGlassControl(
+                cornerRadius: AppTheme.controlRadius,
+                tintColor: isSelected ? AppTheme.accentFill : nil
+            )
         }
-        .buttonStyle(.plain)
-        .liquidGlassControl(
-            cornerRadius: AppTheme.controlRadius,
-            tintColor: isSelected ? AppTheme.accentFill : nil
-        )
+        .buttonStyle(.tactileControl)
     }
 
     private func categorySection(category: StaffCategory, entries: [ShiftEntry]) -> some View {
@@ -306,6 +335,7 @@ struct TodayShiftsView: View {
                 Text("\(workingCount) 人上班")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(AppTheme.textMuted)
+                    .contentTransition(.numericText())
             }
             .padding(.horizontal, 4)
 
@@ -388,7 +418,7 @@ struct TodayShiftsView: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.tactileCard)
     }
 
     // MARK: - Helpers
@@ -453,6 +483,7 @@ struct TodayShiftsView: View {
 /// 临时调班 / 换班快速修改弹窗
 private struct QuickEditShiftSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let entry: ShiftEntry
 
     @State private var inputText: String = ""
@@ -504,7 +535,9 @@ private struct QuickEditShiftSheet: View {
                             let (type, _) = ShiftType.parse(from: code)
                             let selected = inputText == code
                             Button {
-                                inputText = code
+                                withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
+                                    inputText = code
+                                }
                             } label: {
                                 HStack(spacing: 6) {
                                     Circle()
@@ -523,7 +556,7 @@ private struct QuickEditShiftSheet: View {
                                 )
                                 .foregroundStyle(selected ? AppTheme.onAccent : AppTheme.textPrimary)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.tactileControl)
                         }
                     }
                     .padding(.vertical, 4)
@@ -548,6 +581,7 @@ private struct QuickEditShiftSheet: View {
             .onAppear {
                 inputText = entry.rawShiftLabel
             }
+            .sensoryFeedback(.selection, trigger: inputText)
         }
         .presentationDetents([.medium])
     }

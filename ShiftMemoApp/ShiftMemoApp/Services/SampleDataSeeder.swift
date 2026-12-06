@@ -3,12 +3,21 @@ import SwiftData
 
 /// 首次启动时注入一周示例排班（含三张表）与影视/游戏备忘，便于直接体验界面
 enum SampleDataSeeder {
+    private static let hasSeededSchedulesKey = "hasSeededInitialSchedules_v1"
+
+    static func markSchedulesSeededOrManaged() {
+        UserDefaults.standard.set(true, forKey: hasSeededSchedulesKey)
+    }
+
     static func seedIfNeeded(context: ModelContext) {
         let shiftDescriptor = FetchDescriptor<ShiftEntry>()
         let existingShifts = (try? context.fetchCount(shiftDescriptor)) ?? 0
 
-        if existingShifts == 0 {
+        if existingShifts > 0 {
+            markSchedulesSeededOrManaged()
+        } else if !UserDefaults.standard.bool(forKey: hasSeededSchedulesKey) {
             seedWeeklySchedules(context: context)
+            markSchedulesSeededOrManaged()
         }
 
         let memoDescriptor = FetchDescriptor<MediaMemoItem>()

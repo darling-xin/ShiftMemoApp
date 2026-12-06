@@ -114,6 +114,7 @@ private struct ShiftDayTile: View {
                     Text(subtitle)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(isPrimary ? AppTheme.onHero.opacity(0.65) : AppTheme.textMuted)
+                        .contentTransition(.numericText())
                 }
 
                 if let entry {
@@ -158,6 +159,6 @@ private struct ShiftDayTile: View {
                     .strokeBorder(isPrimary ? Color.clear : AppTheme.hairline, lineWidth: 1)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.tactileCard)
     }
 }

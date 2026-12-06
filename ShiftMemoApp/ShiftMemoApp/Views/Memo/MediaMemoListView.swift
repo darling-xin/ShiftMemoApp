@@ -6,6 +6,7 @@ struct MediaMemoListView: View {
     var embeddedInHub: Bool = false
 
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Query(sort: \MediaMemoItem.createdAt, order: .reverse) private var allItems: [MediaMemoItem]
 
     @State private var selectedKindFilter: MediaFilter = .all
@@ -198,6 +199,8 @@ struct MediaMemoListView: View {
             }
         }
         .sensoryFeedback(.success, trigger: randomPickTrigger)
+        .sensoryFeedback(.selection, trigger: selectedKindFilter)
+        .sensoryFeedback(.selection, trigger: selectedStatusFilter)
     }
 
     // MARK: - Subviews
@@ -211,6 +214,7 @@ struct MediaMemoListView: View {
                 Text("待看电影 \(pendingMoviesCount) 部 · 待玩游戏 \(pendingGamesCount) 款")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(AppTheme.textSecondary)
+                    .contentTransition(.numericText())
             }
 
             Spacer()
@@ -218,14 +222,18 @@ struct MediaMemoListView: View {
             Button {
                 pickRandomWishlistItem()
             } label: {
-                Label("抽一个", systemImage: "die.face.5")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(AppTheme.onAccent)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                HStack(spacing: 6) {
+                    Image(systemName: "die.face.5")
+                        .symbolEffect(.bounce, value: randomPickTrigger)
+                    Text("抽一个")
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(AppTheme.onAccent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .liquidGlassControl(cornerRadius: AppTheme.controlRadius, tintColor: AppTheme.accentFill)
             }
-            .buttonStyle(.plain)
-            .liquidGlassControl(cornerRadius: AppTheme.controlRadius, tintColor: AppTheme.accentFill)
+            .buttonStyle(.tactileControl)
             .disabled(allItems.filter { $0.status == .wishlist }.isEmpty)
             .opacity(allItems.filter { $0.status == .wishlist }.isEmpty ? 0.45 : 1)
         }
@@ -301,7 +309,7 @@ struct MediaMemoListView: View {
     // MARK: - Actions
 
     private func markCompleted(_ item: MediaMemoItem) {
-        withAnimation {
+        withAnimation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion)) {
             item.status = .completed
             item.completedAt = .now
         }

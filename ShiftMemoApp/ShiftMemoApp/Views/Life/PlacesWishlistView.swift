@@ -4,10 +4,12 @@ import SwiftData
 /// 想去的地方 & 当地想玩/想看/想吃子清单
 struct PlacesWishlistView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Query(sort: \PlaceToVisit.createdAt, order: .reverse) private var places: [PlaceToVisit]
 
     @State private var showingAddPlace = false
     @State private var targetPlaceForActivity: PlaceToVisit?
+    @State private var toggleFeedbackTrigger: Int = 0
 
     var body: some View {
         ScrollView {
@@ -48,6 +50,7 @@ struct PlacesWishlistView: View {
         .sheet(item: $targetPlaceForActivity) { place in
             AddPlaceActivitySheet(place: place)
         }
+        .sensoryFeedback(.impact(weight: .light), trigger: toggleFeedbackTrigger)
     }
 
     private func placeCard(_ place: PlaceToVisit) -> some View {
@@ -101,7 +104,8 @@ struct PlacesWishlistView: View {
                     Image(systemName: "ellipsis")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(AppTheme.textMuted)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
             }
 
@@ -109,9 +113,11 @@ struct PlacesWishlistView: View {
                 HStack(spacing: 8) {
                     ProgressView(value: Double(done), total: Double(total))
                         .tint(AppTheme.accent)
+                        .animation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion), value: done)
                     Text("\(done)/\(total)")
                         .font(.caption2.monospacedDigit().weight(.medium))
                         .foregroundStyle(AppTheme.textMuted)
+                        .contentTransition(.numericText())
                 }
             }
 
@@ -129,7 +135,7 @@ struct PlacesWishlistView: View {
                                 .fill(AppTheme.raised)
                         )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tactileControl)
             } else {
                 VStack(spacing: 0) {
                     let sorted = place.activities.sorted { !$0.isDone && $1.isDone }
@@ -156,7 +162,7 @@ struct PlacesWishlistView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(AppTheme.accent)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tactileControl)
             }
         }
         .padding(16)
@@ -164,17 +170,21 @@ struct PlacesWishlistView: View {
     }
 
     private func activityRow(_ act: PlaceActivity) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 6) {
             Button {
-                withAnimation(.snappy) {
+                withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
                     act.isDone.toggle()
                 }
+                toggleFeedbackTrigger += 1
             } label: {
                 Image(systemName: act.isDone ? "checkmark.circle.fill" : "circle")
                     .font(.body)
                     .foregroundStyle(act.isDone ? AppTheme.accent : AppTheme.textMuted)
+                    .symbolEffect(.bounce, value: act.isDone)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.tactileControl)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(act.title)

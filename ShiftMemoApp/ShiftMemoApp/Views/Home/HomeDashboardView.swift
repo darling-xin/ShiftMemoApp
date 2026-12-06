@@ -2,10 +2,13 @@ import SwiftUI
 import SwiftData
 
 /// KyleDesk 首页工作台：
-/// 1. 展示「我」今天与明天的班次工牌（点击可直达排班页对应日期）
-/// 2. 展示明日天气预报（早/午/晚温度）与结合明日班型的穿衣通勤建议
-/// 3. 右上角提供外观与主题配色入口
+/// 1. 顶部展示本周休息时间提醒卡（周一至周日休息日高亮与倒计时，点击直达对应日期排班）
+/// 2. 展示「我」今天与明天的班次工牌（点击可直达排班页对应日期）
+/// 3. 展示明日天气预报（早/午/晚温度）与结合明日班型的穿衣通勤建议
+/// 4. 右上角提供外观与主题配色入口
 struct HomeDashboardView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     let onOpenShiftsOnDate: (Date) -> Void
 
     @Query(sort: \ShiftEntry.date) private var allEntries: [ShiftEntry]
@@ -16,8 +19,30 @@ struct HomeDashboardView: View {
     @State private var weatherManager = WeatherManager.shared
     @State private var showingThemeSheet: Bool = false
     @State private var showingLocationSheet: Bool = false
+    @State private var navFeedbackTrigger: Int = 0
+    @State private var refreshFeedbackTrigger: Int = 0
 
     private let calendar = Calendar.mondayFirst
+
+    private enum WeatherDisplayState: Equatable {
+        case setup
+        case loading
+        case report
+        case idle
+    }
+
+    private var weatherDisplayState: WeatherDisplayState {
+        if weatherManager.savedLocation == nil && weatherManager.report == nil {
+            return .setup
+        }
+        if weatherManager.isLoading && weatherManager.report == nil {
+            return .loading
+        }
+        if weatherManager.report != nil {
+            return .report
+        }
+        return .idle
+    }
 
     private var myCategory: StaffCategory {
         StaffCategory.resolve(myCategoryRaw)
@@ -29,19 +54,51 @@ struct HomeDashboardView: View {
     private var myTodayEntry: ShiftEntry? { findMyEntry(on: today) }
     private var myTomorrowEntry: ShiftEntry? { findMyEntry(on: tomorrow) }
 
+    private var thisWeekDates: [Date] {
+        calendar.mondayToSundayDates(for: today)
+    }
+
+    private var myWeekDaySlots: [WeeklyRestDaySlot] {
+        thisWeekDates.map { WeeklyRestDaySlot(date: $0, entry: findMyEntry(on: $0)) }
+    }
+
+    private var myNextWeekFirstOffEntry: ShiftEntry? {
+        guard let nextWeekAnchor = calendar.date(byAdding: .day, value: 7, to: today) else { return nil }
+        return calendar.mondayToSundayDates(for: nextWeekAnchor)
+            .compactMap { findMyEntry(on: $0) }
+            .first { $0.shiftType == .off }
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 16) {
                     homeHeaderStrip
 
+                    WeeklyRestReminderCard(
+                        myName: myStaffName,
+                        today: today,
+                        daySlots: myWeekDaySlots,
+                        nextWeekFirstOffEntry: myNextWeekFirstOffEntry,
+                        onSelectDate: { targetDate in
+                            navFeedbackTrigger += 1
+                            onOpenShiftsOnDate(targetDate)
+                        }
+                    )
+
                     HeroMyShiftCard(
                         myName: myStaffName,
                         myCategoryTitle: myCategory.rawValue,
                         todayEntry: myTodayEntry,
                         tomorrowEntry: myTomorrowEntry,
-                        onSelectToday: { onOpenShiftsOnDate(today) },
-                        onSelectTomorrow: { onOpenShiftsOnDate(tomorrow) }
+                        onSelectToday: {
+                            navFeedbackTrigger += 1
+                            onOpenShiftsOnDate(today)
+                        },
+                        onSelectTomorrow: {
+                            navFeedbackTrigger += 1
+                            onOpenShiftsOnDate(tomorrow)
+                        }
                     )
 
                     tomorrowWeatherCard
@@ -67,11 +124,14 @@ struct HomeDashboardView: View {
                 WeatherLocationPickerSheet()
             }
             .refreshable {
+                refreshFeedbackTrigger += 1
                 await weatherManager.refreshIfNeeded(force: true)
             }
             .task {
                 await weatherManager.refreshIfNeeded(force: false)
             }
+            .sensoryFeedback(.impact(weight: .light), trigger: navFeedbackTrigger)
+            .sensoryFeedback(.selection, trigger: refreshFeedbackTrigger)
         }
     }
 
@@ -116,16 +176,17 @@ struct HomeDashboardView: View {
                     }
                     .foregroundStyle(AppTheme.accent)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.vertical, 6)
                     .background(
                         RoundedRectangle(cornerRadius: AppTheme.tagRadius, style: .continuous)
                             .fill(AppTheme.raised)
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tactileControl)
 
                 if weatherManager.savedLocation != nil {
                     Button {
+                        refreshFeedbackTrigger += 1
                         Task { await weatherManager.refreshIfNeeded(force: true) }
                     } label: {
                         Group {
@@ -138,27 +199,32 @@ struct HomeDashboardView: View {
                                     .foregroundStyle(AppTheme.textSecondary)
                             }
                         }
-                        .frame(width: 26, height: 26)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tactileControl)
                     .disabled(weatherManager.isLoading)
                 }
             }
 
-            if weatherManager.savedLocation == nil && weatherManager.report == nil {
-                weatherSetupPlaceholder
-            } else if weatherManager.isLoading && weatherManager.report == nil {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("正在获取明日天气与穿衣建议...")
-                        .font(.subheadline)
-                        .foregroundStyle(AppTheme.textSecondary)
+            Group {
+                switch weatherDisplayState {
+                case .setup:
+                    weatherSetupPlaceholder
+                        .transition(.opacity)
+                case .loading:
+                    weatherLoadingSkeleton
+                        .transition(.opacity)
+                case .report:
+                    if let report = weatherManager.report {
+                        weatherReportBody(report)
+                            .transition(.opacity)
+                    }
+                case .idle:
+                    EmptyView()
                 }
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 20)
-            } else if let report = weatherManager.report {
-                weatherReportBody(report)
             }
+            .animation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion), value: weatherDisplayState)
 
             if let errorMessage = weatherManager.errorMessage {
                 HStack(alignment: .top, spacing: 8) {
@@ -185,6 +251,46 @@ struct HomeDashboardView: View {
         }
         .padding(16)
         .solidCardSurface(cornerRadius: AppTheme.cardRadius)
+    }
+
+    private var weatherLoadingSkeleton: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous)
+                    .fill(AppTheme.raised)
+                    .frame(width: 44, height: 44)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(AppTheme.raised)
+                        .frame(width: 68, height: 14)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(AppTheme.raised)
+                        .frame(width: 150, height: 11)
+                }
+
+                Spacer(minLength: 8)
+
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(AppTheme.raised)
+                    .frame(width: 64, height: 22)
+            }
+
+            HStack(spacing: 8) {
+                ForEach(0..<3, id: \.self) { _ in
+                    RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous)
+                        .fill(AppTheme.raised)
+                        .frame(height: 54)
+                }
+            }
+
+            RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous)
+                .fill(AppTheme.raised)
+                .frame(height: 82)
+        }
+        .skeletonShimmer()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("正在加载明日天气与穿衣建议")
     }
 
     private var weatherSetupPlaceholder: some View {
@@ -230,7 +336,7 @@ struct HomeDashboardView: View {
                                 .strokeBorder(AppTheme.hairline, lineWidth: 1)
                         )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tactileControl)
             }
         }
     }
@@ -259,6 +365,7 @@ struct HomeDashboardView: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(AppTheme.textMuted)
                         .lineLimit(2)
+                        .contentTransition(.numericText())
                 }
 
                 Spacer(minLength: 8)
@@ -266,6 +373,7 @@ struct HomeDashboardView: View {
                 Text("\(Int(report.tempMin.rounded()))° / \(Int(report.tempMax.rounded()))°")
                     .font(.title3.weight(.bold).monospacedDigit())
                     .foregroundStyle(AppTheme.textPrimary)
+                    .contentTransition(.numericText())
             }
 
             // 早 / 午 / 晚 时段气温条
@@ -284,6 +392,7 @@ struct HomeDashboardView: View {
                                 Text("\(Int(slot.temperature.rounded()))°")
                                     .font(.subheadline.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(AppTheme.textPrimary)
+                                    .contentTransition(.numericText())
                             }
                             if slot.precipitationProbability >= 20 {
                                 Text("雨 \(slot.precipitationProbability)%")
@@ -353,10 +462,11 @@ struct HomeDashboardView: View {
     private func findMyEntry(on date: Date) -> ShiftEntry? {
         let target = myStaffName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return nil }
-        return allEntries.first {
-            calendar.isDate($0.date, inSameDayAs: date)
-                && ($0.personName == target || $0.personName.contains(target))
-        }
+        let dayEntries = allEntries.filter { calendar.isDate($0.date, inSameDayAs: date) }
+        return dayEntries.first { $0.category == myCategory && $0.personName == target }
+            ?? dayEntries.first { $0.personName == target }
+            ?? dayEntries.first { $0.category == myCategory && $0.personName.contains(target) }
+            ?? dayEntries.first { $0.personName.contains(target) }
     }
 
     private var todayDateTitle: String {
@@ -493,7 +603,7 @@ private struct WeatherLocationPickerSheet: View {
                                             .fill(selected ? AppTheme.accentFill : AppTheme.raised)
                                     )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.tactileControl)
                         }
                     }
                     .padding(.vertical, 4)
