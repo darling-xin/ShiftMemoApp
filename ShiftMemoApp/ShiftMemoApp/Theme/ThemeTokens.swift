@@ -550,7 +550,7 @@ struct ThemeSettingsSheet: View {
 
 /// 将相邻的玻璃控件纳入同一渲染容器，避免玻璃互相采样并支持流体融合过渡
 struct LiquidGlassBarContainer<Content: View>: View {
-    var spacing: CGFloat = 8
+    var spacing: CGFloat = 4
     @ViewBuilder var content: () -> Content
 
     var body: some View {
@@ -575,10 +575,21 @@ private struct LiquidGlassControlModifier: ViewModifier {
     let cornerRadius: CGFloat
     let tintColor: Color?
     let interactive: Bool
+    let useCapsule: Bool
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if useCapsule {
+            styledGlass(content: content, shape: Capsule())
+        } else {
+            styledGlass(
+                content: content,
+                shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+        }
+    }
 
+    @ViewBuilder
+    private func styledGlass<S: InsettableShape>(content: Content, shape: S) -> some View {
         if reduceTransparency {
             content
                 .background(shape.fill(tintColor ?? AppTheme.raised))
@@ -599,7 +610,7 @@ private struct LiquidGlassControlModifier: ViewModifier {
     }
 
     @ViewBuilder
-    private func fallbackGlass(content: Content, shape: RoundedRectangle) -> some View {
+    private func fallbackGlass<S: InsettableShape>(content: Content, shape: S) -> some View {
         let specularTop = Color.white.opacity(colorScheme == .dark ? 0.18 : 0.72)
         content
             .background {
@@ -640,9 +651,15 @@ extension View {
     func liquidGlassControl(
         cornerRadius: CGFloat = AppTheme.controlRadius,
         tintColor: Color? = nil,
-        interactive: Bool = true
+        interactive: Bool = true,
+        useCapsule: Bool = false
     ) -> some View {
-        modifier(LiquidGlassControlModifier(cornerRadius: cornerRadius, tintColor: tintColor, interactive: interactive))
+        modifier(LiquidGlassControlModifier(
+            cornerRadius: cornerRadius,
+            tintColor: tintColor,
+            interactive: interactive,
+            useCapsule: useCapsule
+        ))
     }
 
     /// 内容层实心卡片表面（遵循 Apple HIG：内容列表与卡片不使用玻璃效果）
@@ -675,6 +692,28 @@ extension View {
         self
             .buttonStyle(.borderedProminent)
             .tint(tintColor)
+            .foregroundStyle(foregroundColor)
+        #endif
+    }
+
+    /// 次要操作玻璃按钮（与主按钮保持一致的 iOS 26 Liquid Glass 胶囊几何与触控回弹）
+    @ViewBuilder
+    func liquidGlassSecondaryAction(
+        foregroundColor: Color = AppTheme.textPrimary
+    ) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self
+                .buttonStyle(.glass)
+                .foregroundStyle(foregroundColor)
+        } else {
+            self
+                .buttonStyle(.bordered)
+                .foregroundStyle(foregroundColor)
+        }
+        #else
+        self
+            .buttonStyle(.bordered)
             .foregroundStyle(foregroundColor)
         #endif
     }
