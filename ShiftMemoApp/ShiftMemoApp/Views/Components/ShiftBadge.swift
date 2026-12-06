@@ -5,6 +5,7 @@ struct ShiftBadge: View {
     let shiftType: ShiftType
     var rawLabel: String? = nil
     var compact: Bool = false
+    var hideCategoryLabel: Bool = false
 
     private var hasDistinctRaw: Bool {
         if let rawLabel, !rawLabel.isEmpty, rawLabel != shiftType.rawValue {
@@ -19,17 +20,26 @@ struct ShiftBadge: View {
                 .fill(shiftType.badgeColor)
                 .frame(width: 6, height: 6)
 
-            if hasDistinctRaw, let rawLabel {
+            if hideCategoryLabel {
+                Text(rawLabel?.isEmpty == false ? (rawLabel ?? shiftType.rawValue) : shiftType.rawValue)
+                    .font(compact ? .caption2.weight(.medium) : .caption.weight(.medium))
+                    .foregroundStyle(AppTheme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+            } else if hasDistinctRaw, let rawLabel {
                 Text(rawLabel)
                     .font(compact ? .caption2.weight(.medium) : .caption.weight(.medium))
                     .foregroundStyle(AppTheme.textPrimary)
+                    .lineLimit(1)
                 Text(shiftType.rawValue)
                     .font(compact ? .caption2 : .caption)
                     .foregroundStyle(AppTheme.textMuted)
+                    .lineLimit(1)
             } else {
                 Text(shiftType.rawValue)
                     .font(compact ? .caption2.weight(.medium) : .caption.weight(.medium))
                     .foregroundStyle(AppTheme.textPrimary)
+                    .lineLimit(1)
             }
         }
         .padding(.horizontal, 8)

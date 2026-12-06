@@ -25,6 +25,7 @@ struct ScheduleImportView: View {
     @State private var isRecognizing: Bool = false
     @State private var statusMessage: String?
     @State private var errorMessage: String?
+    @State private var showRawTextEditor: Bool = false
 
     private let calendar = Calendar.mondayFirst
 
@@ -146,7 +147,12 @@ struct ScheduleImportView: View {
                     Label("从相册选择排班表截图 (OCR 识别)", systemImage: "photo.on.rectangle")
                     Spacer()
                     if isRecognizing {
-                        ProgressView()
+                        HStack(spacing: 6) {
+                            ProgressView()
+                            Text("正在逐格识别表格...")
+                                .font(.caption)
+                                .foregroundStyle(AppTheme.textMuted)
+                        }
                     }
                 }
             }
@@ -160,42 +166,45 @@ struct ScheduleImportView: View {
             }
             #endif
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("或粘贴 Excel / 微信表格文本")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    Button("填入\(selectedCategory.shortTitle)示例") {
-                        rawTableText = sampleText(for: selectedCategory)
-                        parseCurrentText()
-                    }
-                    .font(.caption)
+            if let statusMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                    Text(statusMessage)
                 }
-
-                TextEditor(text: $rawTableText)
-                    .font(.caption.monospaced())
-                    .frame(minHeight: 112)
-                    .padding(8)
-                    .background(
-                        RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                            .fill(AppTheme.raised)
-                    )
+                .font(.caption)
+                .foregroundStyle(AppTheme.positive)
             }
 
-            HStack {
-                Button("解析表格文本") {
-                    parseCurrentText()
-                }
-                .liquidGlassProminentAction()
-                .disabled(rawTableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                Spacer()
-
-                if let statusMessage {
-                    Text(statusMessage)
+            DisclosureGroup("手动粘贴 / 查看识别文本", isExpanded: $showRawTextEditor) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("粘贴 Excel / 微信表格文本")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Button("填入\(selectedCategory.shortTitle)示例") {
+                            rawTableText = sampleText(for: selectedCategory)
+                            showRawTextEditor = true
+                            parseCurrentText()
+                        }
                         .font(.caption)
-                        .foregroundStyle(AppTheme.positive)
+                    }
+
+                    TextEditor(text: $rawTableText)
+                        .font(.caption.monospaced())
+                        .frame(minHeight: 112)
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                                .fill(AppTheme.raised)
+                        )
+
+                    Button("解析表格文本") {
+                        parseCurrentText()
+                    }
+                    .liquidGlassProminentAction()
+                    .disabled(rawTableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                .padding(.top, 4)
             }
         } header: {
             Text("导入第 \(selectedCategory.displayOrder + 1) 张表：\(selectedCategory.rawValue)")
@@ -205,10 +214,11 @@ struct ScheduleImportView: View {
     }
 
     private let previewCorrectionCodes: [String] = [
-        "正1", "调配", "摆药-艾办", "加药-住院", "01机-住院",
+        "正1", "正1+夜辅", "正2+夜辅", "正3+夜辅",
+        "调配", "摆药-艾办", "摆药-艾办+夜辅", "加药-住院", "01机-住院",
         "中1", "中2", "中3",
         "夜", "夜辅", "下",
-        "休", "请假"
+        "休", "补休", "培训", "请假"
     ]
 
     private var previewPersonNames: [String] {
@@ -269,7 +279,7 @@ struct ScheduleImportView: View {
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(AppTheme.textMuted)
                             }
-                            .frame(width: 76)
+                            .frame(width: 108)
                         }
                     }
                     .padding(.vertical, 8)
@@ -307,16 +317,17 @@ struct ScheduleImportView: View {
                                         ShiftBadge(
                                             shiftType: draft.shiftType,
                                             rawLabel: draft.rawShiftLabel,
-                                            compact: true
+                                            compact: true,
+                                            hideCategoryLabel: true
                                         )
-                                        .frame(width: 76)
+                                        .frame(width: 108)
                                     }
                                     .buttonStyle(.plain)
                                 } else {
                                     Text("-")
                                         .font(.caption2)
                                         .foregroundStyle(AppTheme.textMuted)
-                                        .frame(width: 76)
+                                        .frame(width: 108)
                                 }
                             }
                         }

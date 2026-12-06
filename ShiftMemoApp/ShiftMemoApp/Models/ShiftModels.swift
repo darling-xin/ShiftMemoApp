@@ -109,14 +109,18 @@ enum ShiftType: String, Codable, CaseIterable, Identifiable {
     /// 从排班表单元格文字识别班型大类，返回 (大类, 原始名称)
     /// 判定优先级：休息 > 夜班 > 中班 > 早班，避免“夜辅”“调休”之类被误判
     static func parse(from rawText: String) -> (ShiftType, String) {
-        // 统一去除空白、全角空格，并把全角横线/破折号归一为 "-"
+        // 统一去除空白、全角空格，并把全角横线/破折号/加号归一，修复常见 OCR 噪点（如“正E2”→“正2”）
         let trimmed = rawText
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\u{3000}", with: "")
             .replacingOccurrences(of: "－", with: "-")
             .replacingOccurrences(of: "—", with: "-")
             .replacingOccurrences(of: "–", with: "-")
-        let compact = trimmed.replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "＋", with: "+")
+        let compact = trimmed
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "正E", with: "正")
+            .replacingOccurrences(of: "中E", with: "中")
 
         // 1. 休息：所有带“休”以及带“假”的；空单元格 / 斜杠 / 横线 / 无 也视为休息
         if compact.isEmpty || compact.contains("休") || compact.contains("假")
