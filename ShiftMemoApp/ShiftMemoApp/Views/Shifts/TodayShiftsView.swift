@@ -490,10 +490,11 @@ private struct QuickEditShiftSheet: View {
 
     private let presetShifts: [String] = [
         "正1", "正2", "正3", "正4", "正",
-        "摆药-艾办", "调配", "加药-住院", "01机-住院",
+        "正1+夜辅", "正2+夜辅", "正3+夜辅",
+        "摆药-艾办", "摆药-艾办+夜辅", "调配", "加药-住院", "01机-住院",
         "中1", "中2", "中3",
         "夜", "夜辅1", "夜辅2", "下",
-        "休", "调休", "请假"
+        "休", "补休", "调休", "培训", "请假"
     ]
 
     private var parsedPreview: (ShiftType, String) {

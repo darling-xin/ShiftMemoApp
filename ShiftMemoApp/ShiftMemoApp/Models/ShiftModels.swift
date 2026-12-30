@@ -113,12 +113,20 @@ enum ShiftType: String, Codable, CaseIterable, Identifiable {
         let trimmed = rawText
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\u{3000}", with: "")
+            .replacingOccurrences(of: "＋", with: "+")
             .replacingOccurrences(of: "－", with: "-")
             .replacingOccurrences(of: "—", with: "-")
             .replacingOccurrences(of: "–", with: "-")
         let compact = trimmed.replacingOccurrences(of: " ", with: "")
         let borderNoise = CharacterSet(charactersIn: "|｜:：·•.,，;；'\"")
-        let cleaned = compact.trimmingCharacters(in: borderNoise)
+        let cleaned = compact
+            .trimmingCharacters(in: borderNoise)
+            .replacingOccurrences(of: "正E", with: "正")
+            .replacingOccurrences(of: "中E", with: "中")
+            .replacingOccurrences(of: "正I", with: "正1")
+            .replacingOccurrences(of: "正l", with: "正1")
+            .replacingOccurrences(of: "中I", with: "中1")
+            .replacingOccurrences(of: "中l", with: "中1")
 
         // 1. 夜班下夜（"下"）：优先于“休”判定，直接保留显示为“下”并归类到夜班（排除“下午休/下午假”）
         if cleaned == "下"

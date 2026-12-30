@@ -1,6 +1,10 @@
 import SwiftUI
 import SwiftData
 import Observation
+import PhotosUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// 心愿购物分组管理器（UserDefaults 持久化：支持自由新增、重命名与彻底删除任意默认/自定义分组）
 @Observable
@@ -93,19 +97,38 @@ final class WishBuyGroupManager {
     }
 }
 
-/// 想买清单：支持自由删除/管理分组标签、预计价格汇总统计、单主色占比条、已购/待购切换
+/// 想买清单：电商链接导入比价 · 历史低价追踪 · Folia 风格可交互收藏磁贴墙 · 自由管理分组标签
 struct WishBuyListView: View {
+    private enum DisplayMode: String, CaseIterable, Identifiable {
+        case tiles = "磁贴墙"
+        case list = "清单列表"
+
+        var id: String { rawValue }
+    }
+
     @Environment(\.modelContext) private var modelContext
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openURL) private var openURL
     @Query(sort: \WishBuyItem.createdAt, order: .reverse) private var items: [WishBuyItem]
 
     @State private var groupManager = WishBuyGroupManager.shared
+    @State private var tiltManager = FoliaMotionTiltManager()
+
     @State private var selectedGroup: String = "全部"
     @State private var showPurchased: Bool = false
+    @State private var displayMode: DisplayMode = .tiles
+    @State private var favoritesOnly: Bool = false
+    @State private var cardStyleRaw: String = FoliaTileCardStyle.immersiveCover.rawValue
+    @State private var focusedTileID: UUID?
+    @State private var refreshingItemIDs = Set<UUID>()
+
     @State private var showingAddSheet: Bool = false
+    @State private var initialImportText: String = ""
     @State private var showingManageGroupsSheet: Bool = false
     @State private var editingItem: WishBuyItem?
+    @State private var comparingItem: WishBuyItem?
     @State private var toggleFeedbackTrigger: Int = 0
+    @State private var statusToast: String?
 
     // 分组标签长按上下文菜单的删除/重命名状态
     @State private var groupPendingDelete: String?
@@ -113,6 +136,10 @@ struct WishBuyListView: View {
     @State private var groupPendingRename: String?
     @State private var renameGroupText: String = ""
     @State private var showingRenameGroupAlert: Bool = false
+
+    private var cardStyle: FoliaTileCardStyle {
+        FoliaTileCardStyle(rawValue: cardStyleRaw) ?? .immersiveCover
+    }
 
     private var filterGroups: [String] {
         var list = ["全部"] + groupManager.groups
@@ -130,6 +157,11 @@ struct WishBuyListView: View {
         items
             .filter { showPurchased ? $0.isPurchased : !$0.isPurchased }
             .filter { selectedGroup == "全部" || $0.groupName == selectedGroup }
+            .filter { displayMode == .list || !favoritesOnly || $0.isFavoriteTile }
+    }
+
+    private var favoriteCount: Int {
+        items.filter { (showPurchased ? $0.isPurchased : !$0.isPurchased) && $0.isFavoriteTile }.count
     }
 
     private var pendingTotalPrice: Double {
@@ -144,7 +176,18 @@ struct WishBuyListView: View {
         items.filter(\.isPurchased).reduce(0) { $0 + $1.estimatedPrice }
     }
 
-    /// 按金额降序排列分组占比：仅最高分组使用单主色，其余采用中性色阶梯（unslop 第 7 轮图表规则）
+    private var focusedAmbientColor: Color {
+        if let id = focusedTileID,
+           let matched = visibleItems.first(where: { $0.id == id }) {
+            return TileCoverImageStore.shared.tint(for: matched)
+        }
+        if let first = visibleItems.first {
+            return TileCoverImageStore.shared.tint(for: first)
+        }
+        return AppTheme.accent
+    }
+
+    /// 按金额降序排列分组占比：仅最高分组使用单主色，其余采用中性色阶梯
     private var pendingGroupBreakdown: [(group: String, total: Double, color: Color)] {
         let steps: [Color] = [
             AppTheme.accent,
@@ -172,132 +215,72 @@ struct WishBuyListView: View {
     }
 
     var body: some View {
-        List {
-            Section {
-                budgetSummaryCard
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
+        ZStack {
+            AppTheme.bg.ignoresSafeArea()
+
+            // Folia ExploreLight：磁贴墙背后的柔和封面氛围光晕
+            if displayMode == .tiles && !visibleItems.isEmpty {
+                exploreAmbientHalo
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
             }
 
-            Section {
-                LiquidGlassBarContainer(spacing: 8) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(filterGroups, id: \.self) { group in
-                                let active = selectedGroup == group
-                                let isManaged = group != "全部" && group != "未分组"
-
-                                Button {
-                                    withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
-                                        selectedGroup = group
-                                    }
-                                } label: {
-                                    Text(group)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(active ? AppTheme.onAccent : AppTheme.textPrimary)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
-                                        .liquidGlassControl(
-                                            cornerRadius: AppTheme.controlRadius,
-                                            tintColor: active ? AppTheme.accentFill : nil
-                                        )
-                                }
-                                .buttonStyle(.tactileControl)
-                                .contextMenu {
-                                    if isManaged {
-                                        Button {
-                                            groupPendingRename = group
-                                            renameGroupText = group
-                                            showingRenameGroupAlert = true
-                                        } label: {
-                                            Label("重命名分组", systemImage: "pencil")
-                                        }
-
-                                        Button(role: .destructive) {
-                                            requestDeleteGroup(group)
-                                        } label: {
-                                            Label("删除分组", systemImage: "trash")
-                                        }
-                                    }
-                                }
-                            }
-
-                            Button {
-                                showingManageGroupsSheet = true
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "slider.horizontal.3")
-                                        .font(.caption2)
-                                    Text("管理")
-                                        .font(.caption.weight(.medium))
-                                }
-                                .foregroundStyle(AppTheme.textSecondary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .liquidGlassControl(cornerRadius: AppTheme.controlRadius)
-                            }
-                            .buttonStyle(.tactileControl)
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
-
-                Picker("状态", selection: $showPurchased) {
-                    Text("待买 (\(pendingItems.count))").tag(false)
-                    Text("已买 (\(items.filter(\.isPurchased).count))").tag(true)
-                }
-                .pickerStyle(.segmented)
-            }
-            .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-
-            if groupedVisibleSections.isEmpty {
-                ContentUnavailableView {
-                    Label(showPurchased ? "还没有已买记录" : "待买清单为空", systemImage: "bag")
-                } description: {
-                    Text("记下想买的物品与预计价格，长按或点“管理”可自由删改分组标签")
-                } actions: {
-                    Button("添加想买物品") { showingAddSheet = true }
-                        .liquidGlassProminentAction()
-                }
+            if displayMode == .tiles {
+                tileWallScrollView
             } else {
-                ForEach(groupedVisibleSections, id: \.group) { section in
-                    Section {
-                        ForEach(section.entries) { item in
-                            buyRow(item)
-                                .swipeActions(edge: .trailing) {
-                                    Button(role: .destructive) {
-                                        modelContext.delete(item)
-                                    } label: {
-                                        Label("删除", systemImage: "trash")
-                                    }
-                                }
-                        }
-                    } header: {
-                        HStack {
-                            Text(section.group)
-                                .foregroundStyle(AppTheme.textSecondary)
-                            Spacer()
-                            Text("小计 ¥\(Int(section.subtotal.rounded()))")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(AppTheme.textMuted)
-                                .contentTransition(.numericText())
-                        }
-                    }
-                }
+                classicListView
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(AppTheme.bg)
+        .overlay(alignment: .top) {
+            if let statusToast {
+                Text(statusToast)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AppTheme.onAccent)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(AppTheme.accentFill))
+                    .shadow(color: Color.black.opacity(0.18), radius: 8, y: 4)
+                    .padding(.top, 12)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
         .onAppear {
             groupManager.bootstrapCustomGroupsIfNeeded(from: items)
             if !filterGroups.contains(selectedGroup) {
                 selectedGroup = "全部"
             }
+            if focusedTileID == nil {
+                focusedTileID = visibleItems.first?.id
+            }
+            if displayMode == .tiles {
+                tiltManager.start(reduceMotion: reduceMotion)
+            }
+        }
+        .onDisappear {
+            tiltManager.stop()
+        }
+        .onChange(of: displayMode) { _, mode in
+            if mode == .tiles {
+                tiltManager.start(reduceMotion: reduceMotion)
+            } else {
+                tiltManager.stop()
+            }
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced {
+                tiltManager.stop()
+            } else if displayMode == .tiles {
+                tiltManager.start(reduceMotion: false)
+            }
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    triggerClipboardLinkImport()
+                } label: {
+                    Label("粘贴链接导入", systemImage: "link.badge.plus")
+                }
+
                 Button {
                     showingManageGroupsSheet = true
                 } label: {
@@ -305,6 +288,7 @@ struct WishBuyListView: View {
                 }
 
                 Button {
+                    initialImportText = ""
                     showingAddSheet = true
                 } label: {
                     Image(systemName: "plus")
@@ -314,12 +298,17 @@ struct WishBuyListView: View {
         }
         .sensoryFeedback(.selection, trigger: selectedGroup)
         .sensoryFeedback(.selection, trigger: showPurchased)
+        .sensoryFeedback(.selection, trigger: displayMode)
         .sensoryFeedback(.impact(weight: .light), trigger: toggleFeedbackTrigger)
         .sheet(isPresented: $showingAddSheet) {
             AddWishBuySheet(
                 existingGroups: groupManager.groups,
+                initialShareText: initialImportText,
                 onCreateGroup: { newGroup in
                     groupManager.add(newGroup)
+                },
+                onOpenCompare: { created in
+                    comparingItem = created
                 }
             )
         }
@@ -329,8 +318,14 @@ struct WishBuyListView: View {
                 editingItem: item,
                 onCreateGroup: { newGroup in
                     groupManager.add(newGroup)
+                },
+                onOpenCompare: { target in
+                    comparingItem = target
                 }
             )
+        }
+        .sheet(item: $comparingItem) { item in
+            PriceCompareBrowserSheet(item: item)
         }
         .sheet(isPresented: $showingManageGroupsSheet) {
             ManageWishGroupsSheet(
@@ -371,6 +366,436 @@ struct WishBuyListView: View {
             }
         } message: {
             Text("该分组下的所有物品将同步更新为新名称。")
+        }
+    }
+
+    // MARK: - Folia 氛围光晕背景（ExploreLight）
+
+    private var exploreAmbientHalo: some View {
+        ZStack {
+            Circle()
+                .fill(focusedAmbientColor.opacity(0.24))
+                .frame(width: 340, height: 340)
+                .blur(radius: 88)
+                .offset(x: -70 + CGFloat(tiltManager.tiltX * 16), y: -110 + CGFloat(tiltManager.tiltY * 14))
+
+            Circle()
+                .fill(focusedAmbientColor.opacity(0.16))
+                .frame(width: 280, height: 280)
+                .blur(radius: 96)
+                .offset(x: 90 - CGFloat(tiltManager.tiltX * 12), y: 180 - CGFloat(tiltManager.tiltY * 10))
+        }
+        .animation(.easeInOut(duration: 0.7), value: focusedTileID)
+    }
+
+    // MARK: - 磁贴墙视图（Folia Interactive Tile Wall）
+
+    private var tileWallScrollView: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                quickLinkImportBanner
+                budgetSummaryCard
+                controlsHeader
+
+                if visibleItems.isEmpty {
+                    emptyStateView
+                        .padding(.top, 24)
+                } else {
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 12),
+                            GridItem(.flexible(), spacing: 12)
+                        ],
+                        spacing: 16
+                    ) {
+                        ForEach(visibleItems) { item in
+                            FoliaWishTileView(
+                                item: item,
+                                cardStyle: cardStyle,
+                                tiltManager: tiltManager,
+                                isFocused: focusedTileID == item.id,
+                                isRefreshingPrice: refreshingItemIDs.contains(item.id),
+                                onFocus: {
+                                    focusedTileID = item.id
+                                },
+                                onOpenCompare: {
+                                    comparingItem = item
+                                },
+                                onRefreshPrice: {
+                                    refreshPrice(for: item)
+                                },
+                                onOpenOriginalLink: {
+                                    if let url = item.preferredLinkURL {
+                                        openURL(url)
+                                    } else {
+                                        comparingItem = item
+                                    }
+                                },
+                                onToggleFavorite: {
+                                    toggleFavorite(item)
+                                },
+                                onTogglePurchased: {
+                                    togglePurchased(item)
+                                },
+                                onEdit: {
+                                    editingItem = item
+                                },
+                                onDelete: {
+                                    deleteItem(item)
+                                }
+                            )
+                        }
+                    }
+
+                    Text("轻点磁贴翻转查看历史走势 · 双击打开全网比价曲线 · 晃动手机感受 3D 视差反光")
+                        .font(.caption2)
+                        .foregroundStyle(AppTheme.textMuted)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 4)
+                        .padding(.bottom, 16)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 24)
+        }
+    }
+
+    // MARK: - 传统清单列表视图
+
+    private var classicListView: some View {
+        List {
+            Section {
+                VStack(spacing: 12) {
+                    quickLinkImportBanner
+                    budgetSummaryCard
+                }
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+            }
+
+            Section {
+                controlsHeader
+            }
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+
+            if groupedVisibleSections.isEmpty {
+                emptyStateView
+                    .listRowBackground(Color.clear)
+            } else {
+                ForEach(groupedVisibleSections, id: \.group) { section in
+                    Section {
+                        ForEach(section.entries) { item in
+                            buyRow(item)
+                                .swipeActions(edge: .trailing) {
+                                    Button(role: .destructive) {
+                                        deleteItem(item)
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
+                                    Button {
+                                        comparingItem = item
+                                    } label: {
+                                        Label("比价", systemImage: "chart.xyaxis.line")
+                                    }
+                                    .tint(AppTheme.positive)
+                                }
+                        }
+                    } header: {
+                        HStack {
+                            Text(section.group)
+                                .foregroundStyle(AppTheme.textSecondary)
+                            Spacer()
+                            Text("小计 ¥\(Int(section.subtotal.rounded()))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(AppTheme.textMuted)
+                                .contentTransition(.numericText())
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+    }
+
+    // MARK: - 顶部链接导入横幅与筛选栏
+
+    private var quickLinkImportBanner: some View {
+        Button {
+            triggerClipboardLinkImport()
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 1.0, green: 0.36, blue: 0.14),
+                                    Color(red: 0.88, green: 0.15, blue: 0.16)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 40, height: 40)
+                    Image(systemName: "link.badge.plus")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("粘贴京东 / 淘宝链接自动比价导入")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AppTheme.textPrimary)
+                    Text("自动识别商品名、封面、平台与参考历史低价")
+                        .font(.caption2)
+                        .foregroundStyle(AppTheme.textSecondary)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+            .padding(12)
+            .solidCardSurface(cornerRadius: AppTheme.cardRadius)
+        }
+        .buttonStyle(.tactileCard)
+    }
+
+    private var controlsHeader: some View {
+        VStack(spacing: 10) {
+            // 第一行：磁贴墙 / 清单列表切换 + 收藏过滤 + 风格切换
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    ForEach(DisplayMode.allCases) { mode in
+                        let active = displayMode == mode
+                        Button {
+                            withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
+                                displayMode = mode
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: mode == .tiles ? "square.grid.2x2.fill" : "list.bullet")
+                                    .font(.caption2)
+                                Text(mode.rawValue)
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(active ? AppTheme.onAccent : AppTheme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule().fill(active ? AppTheme.accentFill : Color.clear)
+                            )
+                        }
+                        .buttonStyle(.tactileControl)
+                    }
+                }
+                .padding(3)
+                .liquidGlassControl(cornerRadius: 999, interactive: false)
+
+                Spacer()
+
+                if displayMode == .tiles {
+                    Button {
+                        withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
+                            favoritesOnly.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: favoritesOnly ? "star.fill" : "star")
+                                .font(.caption2)
+                                .foregroundStyle(favoritesOnly ? Color.yellow : AppTheme.textSecondary)
+                            Text("收藏 \(favoriteCount)")
+                                .font(.caption.weight(.medium).monospacedDigit())
+                        }
+                        .foregroundStyle(favoritesOnly ? AppTheme.textPrimary : AppTheme.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .liquidGlassControl(cornerRadius: 999)
+                    }
+                    .buttonStyle(.tactileControl)
+
+                    Button {
+                        withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
+                            let next: FoliaTileCardStyle = cardStyle == .immersiveCover ? .polaroid : .immersiveCover
+                            cardStyleRaw = next.rawValue
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: cardStyle.systemImage)
+                                .font(.caption2)
+                            Text(cardStyle.rawValue)
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundStyle(AppTheme.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .liquidGlassControl(cornerRadius: 999)
+                    }
+                    .buttonStyle(.tactileControl)
+                }
+            }
+
+            // 第二行：可自由增删的分组标签条
+            LiquidGlassBarContainer(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(filterGroups, id: \.self) { group in
+                            let active = selectedGroup == group
+                            let isManaged = group != "全部" && group != "未分组"
+
+                            Button {
+                                withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
+                                    selectedGroup = group
+                                }
+                            } label: {
+                                Text(group)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(active ? AppTheme.onAccent : AppTheme.textPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .liquidGlassControl(
+                                        cornerRadius: 999,
+                                        tintColor: active ? AppTheme.accentFill : nil
+                                    )
+                            }
+                            .buttonStyle(.tactileControl)
+                            .contextMenu {
+                                if isManaged {
+                                    Button {
+                                        groupPendingRename = group
+                                        renameGroupText = group
+                                        showingRenameGroupAlert = true
+                                    } label: {
+                                        Label("重命名分组", systemImage: "pencil")
+                                    }
+
+                                    Button(role: .destructive) {
+                                        requestDeleteGroup(group)
+                                    } label: {
+                                        Label("删除分组", systemImage: "trash")
+                                    }
+                                }
+                            }
+                        }
+
+                        Button {
+                            showingManageGroupsSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.caption2)
+                                Text("管理")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .foregroundStyle(AppTheme.textSecondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .liquidGlassControl(cornerRadius: 999)
+                        }
+                        .buttonStyle(.tactileControl)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            // 第三行：待买 / 已买切换
+            Picker("状态", selection: $showPurchased) {
+                Text("待买 (\(pendingItems.count))").tag(false)
+                Text("已买 (\(items.filter(\.isPurchased).count))").tag(true)
+            }
+            .pickerStyle(.segmented)
+        }
+    }
+
+    private var emptyStateView: some View {
+        ContentUnavailableView {
+            Label(
+                showPurchased ? "还没有已买记录" : (favoritesOnly ? "还没有收藏磁贴" : "待买清单为空"),
+                systemImage: favoritesOnly ? "star" : "bag"
+            )
+        } description: {
+            Text(favoritesOnly ? "点任意商品右上角的星星即可加入 Folia 可交互收藏磁贴墙" : "粘贴京东 / 淘宝分享链接可自动抓取信息、对比好价并记录历史低价")
+        } actions: {
+            if favoritesOnly {
+                Button("显示全部物品") { favoritesOnly = false }
+                    .liquidGlassProminentAction()
+            } else {
+                Button("粘贴链接 / 添加物品") { triggerClipboardLinkImport() }
+                    .liquidGlassProminentAction()
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func triggerClipboardLinkImport() {
+        #if canImport(UIKit)
+        if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !clip.isEmpty,
+           (clip.contains("http") || clip.contains("淘宝") || clip.contains("京东") || clip.contains("拼多多") || clip.contains("天猫")) {
+            initialImportText = clip
+        } else {
+            initialImportText = ""
+        }
+        #else
+        initialImportText = ""
+        #endif
+        showingAddSheet = true
+    }
+
+    private func refreshPrice(for item: WishBuyItem) {
+        guard !refreshingItemIDs.contains(item.id) else { return }
+        refreshingItemIDs.insert(item.id)
+        Task {
+            let result = await ProductLinkCompareService.refreshPriceAndCompare(for: item)
+            await MainActor.run {
+                refreshingItemIDs.remove(item.id)
+                showToast(result)
+            }
+        }
+    }
+
+    private func toggleFavorite(_ item: WishBuyItem) {
+        withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
+            item.isFavoriteTile.toggle()
+        }
+        toggleFeedbackTrigger += 1
+        showToast(item.isFavoriteTile ? "已加入收藏交互磁贴" : "已移出收藏磁贴")
+    }
+
+    private func togglePurchased(_ item: WishBuyItem) {
+        withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
+            item.isPurchased.toggle()
+            item.purchasedAt = item.isPurchased ? .now : nil
+        }
+        toggleFeedbackTrigger += 1
+    }
+
+    private func deleteItem(_ item: WishBuyItem) {
+        withAnimation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion)) {
+            if focusedTileID == item.id {
+                focusedTileID = nil
+            }
+            modelContext.delete(item)
+        }
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation(.snappy) {
+            statusToast = text
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            await MainActor.run {
+                withAnimation(.easeOut) {
+                    if statusToast == text { statusToast = nil }
+                }
+            }
         }
     }
 
@@ -519,19 +944,15 @@ struct WishBuyListView: View {
     }
 
     private func buyRow(_ item: WishBuyItem) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Button {
-                withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
-                    item.isPurchased.toggle()
-                    item.purchasedAt = item.isPurchased ? .now : nil
-                }
-                toggleFeedbackTrigger += 1
+                togglePurchased(item)
             } label: {
                 Image(systemName: item.isPurchased ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
                     .foregroundStyle(item.isPurchased ? AppTheme.accent : AppTheme.textMuted)
                     .symbolEffect(.bounce, value: item.isPurchased)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.tactileControl)
@@ -539,28 +960,66 @@ struct WishBuyListView: View {
             Button {
                 editingItem = item
             } label: {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.name)
-                            .font(.body.weight(.medium))
-                            .strikethrough(item.isPurchased, color: AppTheme.textMuted)
-                            .foregroundStyle(item.isPurchased ? AppTheme.textMuted : AppTheme.textPrimary)
-                        if !item.note.isEmpty {
-                            Text(item.note)
-                                .font(.caption)
-                                .foregroundStyle(AppTheme.textMuted)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(item.platform.shortLabel)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(item.platform.brandColor))
+
+                            Text(item.name)
+                                .font(.subheadline.weight(.medium))
+                                .strikethrough(item.isPurchased, color: AppTheme.textMuted)
+                                .foregroundStyle(item.isPurchased ? AppTheme.textMuted : AppTheme.textPrimary)
+                                .lineLimit(1)
+                        }
+
+                        HStack(spacing: 8) {
+                            if let low = item.effectiveHistoricalLow, low > 0 {
+                                Text("史低 ¥\(Int(low.rounded()))")
+                                    .font(.caption2.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(AppTheme.positive)
+                            }
+                            if !item.note.isEmpty {
+                                Text(item.note)
+                                    .font(.caption2)
+                                    .foregroundStyle(AppTheme.textMuted)
+                                    .lineLimit(1)
+                            }
                         }
                     }
 
                     Spacer()
 
-                    Text("¥\(Int(item.estimatedPrice.rounded()))")
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(item.isPurchased ? AppTheme.textMuted : AppTheme.textPrimary)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("¥\(Int(item.estimatedPrice.rounded()))")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(item.isPurchased ? AppTheme.textMuted : AppTheme.textPrimary)
+                        if item.isFavoriteTile {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(Color.yellow)
+                        }
+                    }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.tactileCard)
+
+            Button {
+                comparingItem = item
+            } label: {
+                Image(systemName: "chart.xyaxis.line")
+                    .font(.subheadline)
+                    .foregroundStyle(AppTheme.accent)
+                    .frame(width: 32, height: 32)
+                    .background(Circle().fill(AppTheme.raised))
+            }
+            .buttonStyle(.tactileControl)
+            .accessibilityLabel("比价与查看历史低价")
         }
         .padding(.vertical, 4)
     }
@@ -632,7 +1091,8 @@ private struct ManageWishGroupsSheet: View {
                                     Image(systemName: "trash")
                                         .font(.subheadline)
                                         .foregroundStyle(AppTheme.danger)
-                                        .frame(width: 28, height: 28)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -763,28 +1223,200 @@ private struct ManageWishGroupsSheet: View {
     }
 }
 
+/// 添加 / 编辑想买物品：支持粘贴京东/淘宝/天猫/拼多多分享口令一键解析比价、自定义封面、史低价与目标价设置
 private struct AddWishBuySheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
 
     let existingGroups: [String]
     var editingItem: WishBuyItem? = nil
+    var initialShareText: String = ""
     var onCreateGroup: (String) -> Void = { _ in }
+    var onOpenCompare: (WishBuyItem) -> Void = { _ in }
+
+    @State private var rawLinkInput = ""
+    @State private var isParsingLink = false
+    @State private var parseStatusMessage: String?
 
     @State private var name = ""
     @State private var priceText = ""
+    @State private var historicalLowText = ""
+    @State private var targetPriceText = ""
+    @State private var platform: EcommercePlatform = .manual
+    @State private var sourceURL = ""
+    @State private var canonicalURL = ""
+    @State private var productSKU = ""
+    @State private var coverImageURL = ""
+    @State private var customCoverData: Data? = nil
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var historicalLowNote = ""
+    @State private var parsedHistory: [WishPricePoint] = []
+    @State private var parsedQuotes: [PlatformPriceQuote] = []
+    @State private var isFavoriteTile = true
+
     @State private var groupName = ""
     @State private var customGroupName = ""
     @State private var note = ""
+    @State private var didAutoParseInitial = false
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("物品与预算") {
+                Section {
+                    TextField("粘贴京东 / 淘宝 / 天猫 / 拼多多链接或口令", text: $rawLinkInput, axis: .vertical)
+                        .lineLimit(2...4)
+                        .font(.subheadline)
+
+                    HStack(spacing: 12) {
+                        Button {
+                            #if canImport(UIKit)
+                            if let clip = UIPasteboard.general.string {
+                                rawLinkInput = clip
+                            }
+                            #endif
+                            Task { await runLinkParse() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isParsingLink {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "wand.and.stars")
+                                }
+                                Text(isParsingLink ? "正在解析与比价..." : "粘贴并解析比价")
+                            }
+                        }
+                        .liquidGlassProminentAction()
+                        .disabled(isParsingLink)
+
+                        if !rawLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isParsingLink {
+                            Button("重新解析") {
+                                Task { await runLinkParse() }
+                            }
+                            .font(.caption)
+                        }
+                    }
+
+                    if let parseStatusMessage {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.seal.fill")
+                                .foregroundStyle(AppTheme.positive)
+                            Text(parseStatusMessage)
+                                .font(.caption)
+                                .foregroundStyle(AppTheme.textSecondary)
+                        }
+                    }
+
+                    if !parsedQuotes.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("抓取到的跨平台好价参考")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(AppTheme.textMuted)
+                            ForEach(parsedQuotes.prefix(4)) { quote in
+                                HStack {
+                                    Text(quote.platform.shortLabel)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Color.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(quote.platform.brandColor))
+                                    Text(quote.title)
+                                        .font(.caption)
+                                        .foregroundStyle(AppTheme.textPrimary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("¥\(Int(quote.price.rounded()))")
+                                        .font(.caption.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(AppTheme.positive)
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                } header: {
+                    Text("商品链接 / 淘口令智能解析")
+                } footer: {
+                    Text("支持京东 3.cn、淘宝 m.tb.cn、天猫、拼多多分享文案；会自动展开短链、提取封面与参考历史低价。")
+                }
+
+                Section("物品与价格") {
                     TextField("想买的东西（如：降噪耳机）", text: $name)
-                    TextField("预计价格（元）", text: $priceText)
-                        .keyboardType(.decimalPad)
-                    TextField("备注（为什么想买 / 型号规格）", text: $note)
+
+                    Picker("购买平台", selection: $platform) {
+                        ForEach(EcommercePlatform.allCases) { p in
+                            Text(p.rawValue).tag(p)
+                        }
+                    }
+
+                    HStack {
+                        Text("当前/预计价")
+                        Spacer()
+                        TextField("元", text: $priceText)
+                            .keyboardType(.decimalPad)
+                            .multilineTextAlignment(.trailing)
+                    }
+
+                    HStack {
+                        Text("历史低价")
+                        Spacer()
+                        TextField("可自动识别或手动填", text: $historicalLowText)
+                            .keyboardType(.decimalPad)
+                            .multilineTextAlignment(.trailing)
+                            .foregroundStyle(AppTheme.positive)
+                    }
+
+                    HStack {
+                        Text("心理目标价")
+                        Spacer()
+                        TextField("达到时高亮提醒", text: $targetPriceText)
+                            .keyboardType(.decimalPad)
+                            .multilineTextAlignment(.trailing)
+                    }
+
+                    TextField("备注（型号规格 / 优惠凑单提示）", text: $note)
+                }
+
+                Section("Folia 磁贴与封面") {
+                    Toggle("加入收藏可交互磁贴墙", isOn: $isFavoriteTile)
+
+                    HStack(spacing: 12) {
+                        if let customCoverData, let uiImg = UIImage(data: customCoverData) {
+                            Image(uiImage: uiImg)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 52, height: 52)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        } else if !coverImageURL.isEmpty, let url = URL(string: coverImageURL) {
+                            AsyncImage(url: url) { phase in
+                                switch phase {
+                                case .success(let image):
+                                    image.resizable().aspectRatio(contentMode: .fill)
+                                default:
+                                    RoundedRectangle(cornerRadius: 10).fill(AppTheme.raised)
+                                }
+                            }
+                            .frame(width: 52, height: 52)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                                Label("从相册选择磁贴封面", systemImage: "photo")
+                                    .font(.subheadline)
+                            }
+                            if customCoverData != nil {
+                                Button("移除自定义封面", role: .destructive) {
+                                    customCoverData = nil
+                                }
+                                .font(.caption)
+                            }
+                        }
+                    }
+
+                    TextField("或粘贴封面图片 URL (https://...)", text: $coverImageURL)
+                        .font(.caption)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
                 }
 
                 Section("物品分组") {
@@ -801,8 +1433,22 @@ private struct AddWishBuySheet: View {
                         TextField("输入新分组名称", text: $customGroupName)
                     }
                 }
+
+                if let editingItem {
+                    Section {
+                        Button {
+                            dismiss()
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 250_000_000)
+                                onOpenCompare(editingItem)
+                            }
+                        } label: {
+                            Label("查看实况比价与历史低价曲线", systemImage: "chart.xyaxis.line")
+                        }
+                    }
+                }
             }
-            .navigationTitle(editingItem == nil ? "添加想买物品" : "编辑想买物品")
+            .navigationTitle(editingItem == nil ? "导入/添加想买商品" : "编辑想买商品")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -810,46 +1456,46 @@ private struct AddWishBuySheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        let resolvedGroup: String
-                        if groupName == "__CUSTOM__" {
-                            let custom = customGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if custom.isEmpty {
-                                resolvedGroup = "未分组"
-                            } else {
-                                resolvedGroup = custom
-                                onCreateGroup(custom)
-                            }
-                        } else {
-                            resolvedGroup = groupName.isEmpty ? "未分组" : groupName
-                        }
-
-                        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let price = Double(priceText) ?? 0
-                        let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
-
-                        if let editingItem {
-                            editingItem.name = trimmedName
-                            editingItem.estimatedPrice = price
-                            editingItem.groupName = resolvedGroup
-                            editingItem.note = trimmedNote
-                        } else {
-                            let item = WishBuyItem(
-                                name: trimmedName,
-                                estimatedPrice: price,
-                                groupName: resolvedGroup,
-                                note: trimmedNote
-                            )
-                            modelContext.insert(item)
-                        }
-                        dismiss()
+                        saveItem()
                     }
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onChange(of: selectedPhotoItem) { _, newItem in
+                guard let newItem else { return }
+                Task {
+                    if let data = try? await newItem.loadTransferable(type: Data.self) {
+                        // 适度压缩封面尺寸保障 SwiftData 流畅读写
+                        if let uiImg = UIImage(data: data),
+                           let jpeg = uiImg.jpegData(compressionQuality: 0.72) {
+                            customCoverData = jpeg
+                        } else {
+                            customCoverData = data
+                        }
+                    }
                 }
             }
             .onAppear {
                 if let editingItem {
                     name = editingItem.name
                     priceText = editingItem.estimatedPrice > 0 ? String(format: "%.0f", editingItem.estimatedPrice) : ""
+                    if let low = editingItem.historicalLowPrice, low > 0 {
+                        historicalLowText = String(format: "%.0f", low)
+                    }
+                    if let target = editingItem.targetPrice, target > 0 {
+                        targetPriceText = String(format: "%.0f", target)
+                    }
+                    platform = editingItem.platform
+                    sourceURL = editingItem.sourceURL
+                    canonicalURL = editingItem.canonicalURL
+                    productSKU = editingItem.productSKU
+                    rawLinkInput = editingItem.sourceURL.isEmpty ? editingItem.canonicalURL : editingItem.sourceURL
+                    coverImageURL = editingItem.coverImageURL
+                    customCoverData = editingItem.customCoverData
+                    historicalLowNote = editingItem.historicalLowNote
+                    parsedHistory = editingItem.priceHistory
+                    parsedQuotes = editingItem.platformQuotes
+                    isFavoriteTile = editingItem.isFavoriteTile
                     if existingGroups.contains(editingItem.groupName) || editingItem.groupName == "未分组" {
                         groupName = editingItem.groupName
                     } else {
@@ -859,8 +1505,123 @@ private struct AddWishBuySheet: View {
                     note = editingItem.note
                 } else {
                     groupName = existingGroups.first ?? "__CUSTOM__"
+                    if !didAutoParseInitial && !initialShareText.isEmpty {
+                        didAutoParseInitial = true
+                        rawLinkInput = initialShareText
+                        Task { await runLinkParse() }
+                    }
                 }
             }
         }
+    }
+
+    private func runLinkParse() async {
+        let input = rawLinkInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else { return }
+        isParsingLink = true
+        let draft = await ProductLinkCompareService.parseAndCompare(
+            rawInput: input,
+            availableGroups: existingGroups
+        )
+        isParsingLink = false
+
+        if !draft.title.isEmpty {
+            name = draft.title
+        }
+        platform = draft.platform
+        sourceURL = draft.sourceURL
+        canonicalURL = draft.canonicalURL
+        productSKU = draft.sku
+        if !draft.coverImageURL.isEmpty && customCoverData == nil {
+            coverImageURL = draft.coverImageURL
+        }
+        if let price = draft.currentPrice, price > 0 {
+            priceText = String(format: "%.0f", price)
+        }
+        if let low = draft.historicalLowPrice, low > 0 {
+            historicalLowText = String(format: "%.0f", low)
+        }
+        historicalLowNote = draft.historicalLowNote
+        parsedHistory = draft.priceHistory
+        parsedQuotes = draft.platformQuotes
+        if editingItem == nil && existingGroups.contains(draft.suggestedGroup) {
+            groupName = draft.suggestedGroup
+        }
+        parseStatusMessage = draft.statusSummary
+    }
+
+    private func saveItem() {
+        let resolvedGroup: String
+        if groupName == "__CUSTOM__" {
+            let custom = customGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if custom.isEmpty {
+                resolvedGroup = "未分组"
+            } else {
+                resolvedGroup = custom
+                onCreateGroup(custom)
+            }
+        } else {
+            resolvedGroup = groupName.isEmpty ? "未分组" : groupName
+        }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let price = Double(priceText) ?? 0
+        let lowPrice = Double(historicalLowText).flatMap { $0 > 0 ? $0 : nil }
+        let targetPrice = Double(targetPriceText).flatMap { $0 > 0 ? $0 : nil }
+        let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let editingItem {
+            editingItem.name = trimmedName
+            editingItem.estimatedPrice = price
+            editingItem.groupName = resolvedGroup
+            editingItem.note = trimmedNote
+            editingItem.platform = platform
+            editingItem.sourceURL = sourceURL
+            editingItem.canonicalURL = canonicalURL
+            editingItem.productSKU = productSKU
+            editingItem.coverImageURL = coverImageURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            editingItem.customCoverData = customCoverData
+            editingItem.historicalLowPrice = lowPrice
+            editingItem.historicalLowNote = historicalLowNote
+            editingItem.targetPrice = targetPrice
+            editingItem.isFavoriteTile = isFavoriteTile
+            if !parsedQuotes.isEmpty {
+                editingItem.platformQuotes = parsedQuotes
+            }
+            if !parsedHistory.isEmpty {
+                editingItem.priceHistory = parsedHistory
+            } else if price > 0 {
+                editingItem.recordPriceSnapshot(price, tag: "更新", date: .now)
+            }
+        } else {
+            let item = WishBuyItem(
+                name: trimmedName,
+                estimatedPrice: price,
+                groupName: resolvedGroup,
+                note: trimmedNote,
+                sourceURL: sourceURL,
+                canonicalURL: canonicalURL,
+                platformRaw: platform.rawValue,
+                productSKU: productSKU,
+                coverImageURL: coverImageURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                customCoverData: customCoverData,
+                historicalLowPrice: lowPrice,
+                historicalLowNote: historicalLowNote,
+                targetPrice: targetPrice,
+                isFavoriteTile: isFavoriteTile,
+                lastPriceCheckAt: parsedQuotes.isEmpty ? nil : .now
+            )
+            item.platformQuotes = parsedQuotes
+            if !parsedHistory.isEmpty {
+                item.priceHistory = parsedHistory
+            } else if price > 0 {
+                item.recordPriceSnapshot(price, tag: "导入", date: .now)
+            }
+            if let lowPrice, lowPrice > 0 && !item.priceHistory.contains(where: { abs($0.price - lowPrice) < 0.5 }) {
+                item.recordPriceSnapshot(lowPrice, tag: "史低", date: Calendar.current.date(byAdding: .day, value: -14, to: .now) ?? .now)
+            }
+            modelContext.insert(item)
+        }
+        dismiss()
     }
 }

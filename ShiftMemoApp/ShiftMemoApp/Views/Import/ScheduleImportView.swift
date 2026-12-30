@@ -33,6 +33,9 @@ struct ScheduleImportView: View {
     @State private var pendingDeleteScope: PendingDeleteScope? = nil
     @State private var saveSuccessTrigger: Int = 0
     @State private var deleteFeedbackTrigger: Int = 0
+    @State private var showRawTextEditor: Bool = false
+    @State private var customShiftEditIndex: Int? = nil
+    @State private var customShiftText: String = ""
 
     private let calendar = Calendar.mondayFirst
 
@@ -138,6 +141,28 @@ struct ScheduleImportView: View {
         .sensoryFeedback(.success, trigger: saveSuccessTrigger)
         .sensoryFeedback(.warning, trigger: deleteFeedbackTrigger)
         .sensoryFeedback(.selection, trigger: selectedCategory)
+        .alert(
+            "自定义班次",
+            isPresented: Binding(
+                get: { customShiftEditIndex != nil },
+                set: { if !$0 { customShiftEditIndex = nil } }
+            )
+        ) {
+            TextField("如：正1+夜辅 / 产假50 / 培训", text: $customShiftText)
+            Button("取消", role: .cancel) {
+                customShiftEditIndex = nil
+            }
+            Button("保存") {
+                if let idx = customShiftEditIndex, parsedDrafts.indices.contains(idx) {
+                    let (newType, newLabel) = ShiftType.parse(from: customShiftText)
+                    parsedDrafts[idx].shiftType = newType
+                    parsedDrafts[idx].rawShiftLabel = newLabel
+                }
+                customShiftEditIndex = nil
+            }
+        } message: {
+            Text("输入任意班次文案，系统会自动识别所属班型大类。")
+        }
     }
 
     // MARK: - Sections
@@ -215,7 +240,12 @@ struct ScheduleImportView: View {
                     Label("从相册选择排班表截图 (OCR 识别)", systemImage: "photo.on.rectangle")
                     Spacer()
                     if isRecognizing {
-                        ProgressView()
+                        HStack(spacing: 6) {
+                            ProgressView()
+                            Text("正在逐格精准识别...")
+                                .font(.caption)
+                                .foregroundStyle(AppTheme.textMuted)
+                        }
                     }
                 }
             }
@@ -229,55 +259,59 @@ struct ScheduleImportView: View {
             }
             #endif
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("或粘贴 Excel / 微信表格文本")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    Button("填入\(selectedCategory.shortTitle)示例") {
-                        rawTableText = sampleText(for: selectedCategory)
-                        parseCurrentText()
-                    }
-                    .font(.caption)
+            if let statusMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                    Text(statusMessage)
                 }
-
-                TextEditor(text: $rawTableText)
-                    .font(.caption.monospaced())
-                    .frame(minHeight: 112)
-                    .padding(8)
-                    .background(
-                        RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                            .fill(AppTheme.raised)
-                    )
+                .font(.caption)
+                .foregroundStyle(AppTheme.positive)
             }
 
-            HStack {
-                Button("解析表格文本") {
-                    parseCurrentText()
-                }
-                .liquidGlassProminentAction()
-                .disabled(rawTableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                Spacer()
-
-                if let statusMessage {
-                    Text(statusMessage)
+            DisclosureGroup("手动粘贴文本 / 查看识别原稿", isExpanded: $showRawTextEditor) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Excel / 微信表格文本")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Button("填入\(selectedCategory.shortTitle)示例") {
+                            rawTableText = sampleText(for: selectedCategory)
+                            showRawTextEditor = true
+                            parseCurrentText()
+                        }
                         .font(.caption)
-                        .foregroundStyle(AppTheme.positive)
+                    }
+
+                    TextEditor(text: $rawTableText)
+                        .font(.caption.monospaced())
+                        .frame(minHeight: 112)
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                                .fill(AppTheme.raised)
+                        )
+
+                    Button("解析表格文本") {
+                        parseCurrentText()
+                    }
+                    .liquidGlassProminentAction()
+                    .disabled(rawTableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                .padding(.top, 4)
             }
         } header: {
             Text("导入第 \(selectedCategory.displayOrder + 1) 张表：\(selectedCategory.rawValue)")
         } footer: {
-            Text("支持“姓名, 周一, 周二...”或带日期表头（如 12/7），自动识别归类：含“正”/“早”/摆药-艾办/调配/加药-住院/01机-住院→早班，中1~3/中班→中班，夜/下/夜辅→夜班，含“休”“假”→休息。")
+            Text("支持“姓名, 周一, 周二...”或带日期表头（如 2026.12.28 / 12/7），自动识别归类：含“正”/“早”/摆药-艾办/调配/加药-住院/01机-住院→早班，中1~3/中班→中班，夜/下/夜辅→夜班，含“休”“假”→休息。")
         }
     }
 
     private let previewCorrectionCodes: [String] = [
-        "正1", "正-分处方", "早八点半", "调配", "摆药-艾办", "加药-住院", "01机-住院",
+        "正1", "正2", "正3", "正", "正1+夜辅", "正2+夜辅", "正3+夜辅",
+        "正-分处方", "早八点半", "调配", "摆药-艾办", "摆药-艾办+夜辅", "加药-住院", "01机-住院",
         "中1", "中2", "中3", "中班",
         "夜", "夜辅", "下",
-        "休", "请假"
+        "休", "补休", "培训", "请假"
     ]
 
     private var previewPersonNames: [String] {
@@ -338,7 +372,7 @@ struct ScheduleImportView: View {
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(AppTheme.textMuted)
                             }
-                            .frame(width: 92)
+                            .frame(width: 108)
                         }
                     }
                     .padding(.vertical, 8)
@@ -372,20 +406,28 @@ struct ScheduleImportView: View {
                                                 parsedDrafts[idx].rawShiftLabel = newLabel
                                             }
                                         }
+                                        Divider()
+                                        Button {
+                                            customShiftText = draft.rawShiftLabel
+                                            customShiftEditIndex = idx
+                                        } label: {
+                                            Label("自定义班次...", systemImage: "pencil")
+                                        }
                                     } label: {
                                         ShiftBadge(
                                             shiftType: draft.shiftType,
                                             rawLabel: draft.rawShiftLabel,
-                                            compact: true
+                                            compact: true,
+                                            hideCategoryLabel: true
                                         )
-                                        .frame(width: 92)
+                                        .frame(width: 108)
                                     }
                                     .buttonStyle(.plain)
                                 } else {
                                     Text("-")
                                         .font(.caption2)
                                         .foregroundStyle(AppTheme.textMuted)
-                                        .frame(width: 92)
+                                        .frame(width: 108)
                                 }
                             }
                         }

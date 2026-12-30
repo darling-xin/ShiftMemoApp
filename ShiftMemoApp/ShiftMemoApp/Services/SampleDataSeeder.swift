@@ -266,13 +266,109 @@ enum SampleDataSeeder {
     }
 
     static func seedWishBuyItems(context: ModelContext) {
+        let cal = Calendar.current
+        let now = Date.now
+
+        func encodeHistory(_ points: [(daysAgo: Int, price: Double, tag: String)]) -> String {
+            let list = points.map {
+                WishPricePoint(
+                    date: cal.date(byAdding: .day, value: -$0.daysAgo, to: now) ?? now,
+                    price: $0.price,
+                    tag: $0.tag
+                )
+            }
+            guard let data = try? JSONEncoder().encode(list),
+                  let json = String(data: data, encoding: .utf8) else {
+                return ""
+            }
+            return json
+        }
+
+        func encodeQuotes(_ quotes: [(EcommercePlatform, Double, String)]) -> String {
+            let list = quotes.map {
+                PlatformPriceQuote(platformRaw: $0.0.rawValue, price: $0.1, title: $0.2)
+            }
+            guard let data = try? JSONEncoder().encode(list),
+                  let json = String(data: data, encoding: .utf8) else {
+                return ""
+            }
+            return json
+        }
+
         let items: [WishBuyItem] = [
-            WishBuyItem(name: "AirPods Pro 3", estimatedPrice: 1899, groupName: "数码外设", note: "夜班通勤降噪用"),
-            WishBuyItem(name: "Keychron 矮轴机械键盘", estimatedPrice: 549, groupName: "数码外设", note: "桌面无线化"),
-            WishBuyItem(name: "塞尔达：智慧的再现 实体卡", estimatedPrice: 320, groupName: "游戏周边", note: "Switch 便携玩"),
-            WishBuyItem(name: "PS5 DualSense 午夜黑手柄", estimatedPrice: 489, groupName: "游戏周边", isPurchased: true, note: "双人本地联机备用", purchasedAt: .now.addingTimeInterval(-86400 * 5)),
-            WishBuyItem(name: "人体工学护腰坐垫", estimatedPrice: 268, groupName: "居家生活", note: "加班久坐救星"),
-            WishBuyItem(name: "防水通勤双肩包", estimatedPrice: 399, groupName: "服饰鞋包", note: "下班直奔健身房能装")
+            WishBuyItem(
+                name: "AirPods Pro 3",
+                estimatedPrice: 1799,
+                groupName: "数码外设",
+                note: "夜班通勤降噪用",
+                platformRaw: EcommercePlatform.jd.rawValue,
+                historicalLowPrice: 1649,
+                historicalLowNote: "大促好价参考（拼多多）",
+                targetPrice: 1699,
+                priceHistoryJSON: encodeHistory([(45, 1899, "首发价"), (28, 1799, "满减"), (14, 1649, "史低"), (0, 1799, "当前价")]),
+                platformQuotesJSON: encodeQuotes([(.pdd, 1649, "百亿补贴"), (.jd, 1799, "自营旗舰"), (.tmall, 1849, "官方店")]),
+                isFavoriteTile: true
+            ),
+            WishBuyItem(
+                name: "Keychron 矮轴机械键盘",
+                estimatedPrice: 469,
+                groupName: "数码外设",
+                note: "桌面无线化",
+                platformRaw: EcommercePlatform.tmall.rawValue,
+                historicalLowPrice: 469,
+                historicalLowNote: "当前已至近 90 天史低",
+                priceHistoryJSON: encodeHistory([(40, 569, "日常价"), (21, 519, "活动价"), (7, 489, "凑单价"), (0, 469, "史低")]),
+                platformQuotesJSON: encodeQuotes([(.tmall, 469, "官方旗舰"), (.jd, 499, "自营店")]),
+                isFavoriteTile: true
+            ),
+            WishBuyItem(
+                name: "塞尔达：智慧的再现 实体卡",
+                estimatedPrice: 298,
+                groupName: "游戏周边",
+                note: "Switch 便携玩",
+                platformRaw: EcommercePlatform.pdd.rawValue,
+                historicalLowPrice: 279,
+                historicalLowNote: "拼多多百亿补贴低点",
+                priceHistoryJSON: encodeHistory([(35, 349, "首发价"), (18, 319, "好价"), (9, 279, "史低"), (0, 298, "当前价")]),
+                platformQuotesJSON: encodeQuotes([(.pdd, 279, "百亿补贴"), (.taobao, 298, "电玩专营"), (.jd, 318, "现货")]),
+                isFavoriteTile: true
+            ),
+            WishBuyItem(
+                name: "PS5 DualSense 午夜黑手柄",
+                estimatedPrice: 489,
+                groupName: "游戏周边",
+                isPurchased: true,
+                note: "双人本地联机备用",
+                purchasedAt: now.addingTimeInterval(-86400 * 5),
+                platformRaw: EcommercePlatform.jd.rawValue,
+                historicalLowPrice: 439,
+                historicalLowNote: "大促史低",
+                priceHistoryJSON: encodeHistory([(30, 529, "日常价"), (12, 439, "史低"), (5, 489, "入手价")]),
+                isFavoriteTile: false
+            ),
+            WishBuyItem(
+                name: "人体工学护腰坐垫",
+                estimatedPrice: 268,
+                groupName: "居家生活",
+                note: "加班久坐救星",
+                platformRaw: EcommercePlatform.taobao.rawValue,
+                historicalLowPrice: 229,
+                historicalLowNote: "券后好价参考（淘宝）",
+                priceHistoryJSON: encodeHistory([(30, 299, "日常价"), (15, 229, "史低"), (0, 268, "当前价")]),
+                platformQuotesJSON: encodeQuotes([(.taobao, 229, "领券参考"), (.jd, 268, "自营现货")]),
+                isFavoriteTile: true
+            ),
+            WishBuyItem(
+                name: "防水通勤双肩包",
+                estimatedPrice: 399,
+                groupName: "服饰鞋包",
+                note: "下班直奔健身房能装",
+                platformRaw: EcommercePlatform.jd.rawValue,
+                historicalLowPrice: 349,
+                historicalLowNote: "换季清仓低价",
+                priceHistoryJSON: encodeHistory([(25, 429, "吊牌价"), (10, 349, "史低"), (0, 399, "当前价")]),
+                isFavoriteTile: false
+            )
         ]
         items.forEach { context.insert($0) }
     }
