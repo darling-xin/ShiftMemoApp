@@ -1,4 +1,5 @@
 import SwiftUI
+import SwiftData
 import Observation
 #if canImport(UIKit)
 import UIKit
@@ -735,7 +736,7 @@ struct FoliaWishTileView: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 2)
-                    flipIconButton(tint: AppTheme.textPrimary, bg: AppTheme.surface.opacity(0.65))
+                    flipIconButton(tint: AppTheme.textPrimary, bg: AppTheme.card.opacity(0.65))
                 }
 
                 // 历史价格折线 Sparkline
@@ -762,7 +763,7 @@ struct FoliaWishTileView: View {
                                 }
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
-                                .background(Capsule().fill(AppTheme.surface.opacity(0.75)))
+                                .background(Capsule().fill(AppTheme.card.opacity(0.75)))
                             }
                         }
                     }
@@ -931,7 +932,7 @@ struct FoliaWishTileView: View {
             .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(highlight ? dominantTint : AppTheme.surface.opacity(0.72))
+                    .fill(highlight ? dominantTint : AppTheme.card.opacity(0.72))
             )
         }
         .buttonStyle(.tactileControl)
@@ -1053,7 +1054,7 @@ struct WishPriceSparklineView: View {
                 }
             } else {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(AppTheme.surface.opacity(0.35))
+                    .fill(AppTheme.card.opacity(0.35))
                     .overlay(
                         Text("点「比价」或「刷新」积累走势")
                             .font(.system(size: 10))
@@ -1080,7 +1081,7 @@ struct WishPriceSparklineView: View {
         .padding(6)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(AppTheme.surface.opacity(0.45))
+                .fill(AppTheme.card.opacity(0.45))
         )
     }
 }

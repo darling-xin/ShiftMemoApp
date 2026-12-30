@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 /// 从京东 / 淘宝 / 天猫 / 拼多多分享口令或链接解析出的商品草稿
 struct ImportedProductDraft: Sendable {
