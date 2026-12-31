@@ -20,6 +20,7 @@ enum CalendarSyncService {
         }
     }
 
+    @MainActor
     static func syncMyShifts(
         allEntries: [ShiftEntry],
         myName: String,

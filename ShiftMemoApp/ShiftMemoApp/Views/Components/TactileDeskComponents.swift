@@ -37,7 +37,6 @@ struct LiquidDeskBackgroundView: View {
             let dx = Float(sin(t) * 0.09)
             let dy = Float(cos(t * 0.82) * 0.08)
             let dx2 = Float(cos(t * 0.63 + 1.2) * 0.08)
-            let dy2 = Float(sin(t * 0.74 + 0.6) * 0.07)
 
             let base = AppTheme.bg
             let tint = AppTheme.accent.opacity(colorScheme == .dark ? 0.12 : 0.08)
@@ -50,9 +49,9 @@ struct LiquidDeskBackgroundView: View {
                 width: 3,
                 height: 3,
                 points: [
-                    SIMD2(0.0, 0.0), SIMD2(0.5, 0.0), SIMD2(1.0, 0.0),
-                    SIMD2(0.0, 0.5), SIMD2(0.5 + dx, 0.46 + dy), SIMD2(1.0, 0.5),
-                    SIMD2(0.0, 1.0), SIMD2(0.5 + dx2, 1.0 + min(0, dy2) * 0.0), SIMD2(1.0, 1.0)
+                    SIMD2<Float>(0.0, 0.0), SIMD2<Float>(0.5, 0.0), SIMD2<Float>(1.0, 0.0),
+                    SIMD2<Float>(0.0, 0.5), SIMD2<Float>(0.5 + dx, 0.46 + dy), SIMD2<Float>(1.0, 0.5),
+                    SIMD2<Float>(0.0, 1.0), SIMD2<Float>(0.5 + dx2, 1.0), SIMD2<Float>(1.0, 1.0)
                 ],
                 colors: [
                     base, warmShift, base,
@@ -166,38 +165,50 @@ struct VerticalPerforatedLine: View {
 
 // MARK: - 3. 缝线皮革卡包前袋轮廓与材质
 
-struct StitchedLeatherPocketShape: Shape {
+struct StitchedLeatherPocketShape: InsettableShape {
     var cornerRadius: CGFloat = 22
     var notchWidth: CGFloat = 96
     var notchDepth: CGFloat = 18
+    var insetAmount: CGFloat = 0
+
+    func inset(by amount: CGFloat) -> some InsettableShape {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
 
     func path(in rect: CGRect) -> Path {
-        let w = rect.width
-        let h = rect.height
-        let r = min(cornerRadius, min(w, h) * 0.25)
+        let rRect = rect.insetBy(dx: insetAmount, dy: insetAmount)
+        let w = rRect.width
+        let h = rRect.height
+        let minX = rRect.minX
+        let minY = rRect.minY
+        let maxX = rRect.maxX
+        let maxY = rRect.maxY
+        let r = max(0, min(cornerRadius - insetAmount, min(w, h) * 0.25))
         let halfNotch = min(notchWidth * 0.5, w * 0.30)
-        let cx = w * 0.5
+        let cx = rRect.midX
 
         var path = Path()
-        path.move(to: CGPoint(x: 0, y: r))
-        path.addQuadCurve(to: CGPoint(x: r, y: 0), control: CGPoint(x: 0, y: 0))
-        path.addLine(to: CGPoint(x: cx - halfNotch, y: 0))
+        path.move(to: CGPoint(x: minX, y: minY + r))
+        path.addQuadCurve(to: CGPoint(x: minX + r, y: minY), control: CGPoint(x: minX, y: minY))
+        path.addLine(to: CGPoint(x: cx - halfNotch, y: minY))
         path.addCurve(
-            to: CGPoint(x: cx, y: notchDepth),
-            control1: CGPoint(x: cx - halfNotch * 0.55, y: 0),
-            control2: CGPoint(x: cx - halfNotch * 0.42, y: notchDepth)
+            to: CGPoint(x: cx, y: minY + notchDepth),
+            control1: CGPoint(x: cx - halfNotch * 0.55, y: minY),
+            control2: CGPoint(x: cx - halfNotch * 0.42, y: minY + notchDepth)
         )
         path.addCurve(
-            to: CGPoint(x: cx + halfNotch, y: 0),
-            control1: CGPoint(x: cx + halfNotch * 0.42, y: notchDepth),
-            control2: CGPoint(x: cx + halfNotch * 0.55, y: 0)
+            to: CGPoint(x: cx + halfNotch, y: minY),
+            control1: CGPoint(x: cx + halfNotch * 0.42, y: minY + notchDepth),
+            control2: CGPoint(x: cx + halfNotch * 0.55, y: minY)
         )
-        path.addLine(to: CGPoint(x: w - r, y: 0))
-        path.addQuadCurve(to: CGPoint(x: w, y: r), control: CGPoint(x: w, y: 0))
-        path.addLine(to: CGPoint(x: w, y: h - r))
-        path.addQuadCurve(to: CGPoint(x: w - r, y: h), control: CGPoint(x: w, y: h))
-        path.addLine(to: CGPoint(x: r, y: h))
-        path.addQuadCurve(to: CGPoint(x: 0, y: h - r), control: CGPoint(x: 0, y: h))
+        path.addLine(to: CGPoint(x: maxX - r, y: minY))
+        path.addQuadCurve(to: CGPoint(x: maxX, y: minY + r), control: CGPoint(x: maxX, y: minY))
+        path.addLine(to: CGPoint(x: maxX, y: maxY - r))
+        path.addQuadCurve(to: CGPoint(x: maxX - r, y: maxY), control: CGPoint(x: maxX, y: maxY))
+        path.addLine(to: CGPoint(x: minX + r, y: maxY))
+        path.addQuadCurve(to: CGPoint(x: minX, y: maxY - r), control: CGPoint(x: minX, y: maxY))
         path.closeSubpath()
         return path
     }

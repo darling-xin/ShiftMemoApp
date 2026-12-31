@@ -449,6 +449,7 @@ enum BackupRestoreService {
         if let layoutBase64 = prefs.homeDeskLayoutDataBase64,
            let layoutData = Data(base64Encoded: layoutBase64) {
             defaults.set(layoutData, forKey: "homeDeskLayout_v1")
+            HomeDeskLayoutManager.shared.reloadFromDefaults()
         }
         if let enabled = prefs.bedtimeReminderEnabled { ReminderScheduler.isBedtimeReminderEnabled = enabled }
         if let hour = prefs.bedtimeReminderHour { ReminderScheduler.bedtimeHour = hour }

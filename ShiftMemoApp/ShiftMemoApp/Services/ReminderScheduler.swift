@@ -116,21 +116,24 @@ enum ReminderScheduler {
 
     // MARK: - 睡前次日班次与穿衣建议通知
 
+    private struct PendingShiftAlert: Sendable {
+        let id: String
+        let title: String
+        let body: String
+        let comps: DateComponents
+    }
+
+    @MainActor
     static func scheduleUpcomingShifts(
         allEntries: [ShiftEntry],
         myName: String,
         myCategory: StaffCategory,
         weatherReport: TomorrowWeatherReport?
     ) {
-        let center = UNUserNotificationCenter.current()
-        center.getPendingNotificationRequests { requests in
-            let idsToRemove = requests.map(\.identifier).filter { $0.hasPrefix("shift-bedtime-") }
-            if !idsToRemove.isEmpty {
-                center.removePendingNotificationRequests(withIdentifiers: idsToRemove)
-            }
+        let enabled = isBedtimeReminderEnabled
+        var alerts: [PendingShiftAlert] = []
 
-            guard isBedtimeReminderEnabled else { return }
-
+        if enabled {
             let cal = Calendar.mondayFirst
             let today = cal.startOfDay(for: .now)
             let hour = bedtimeHour
@@ -181,15 +184,30 @@ enum ReminderScheduler {
                     lines.append("早点休息，明天通勤顺利。")
                 }
 
-                let content = UNMutableNotificationContent()
-                content.title = "明日班次：\(nextEntry.rawShiftLabel) · \(nextEntry.shiftType.rawValue)"
-                content.body = lines.joined(separator: " ")
-                content.sound = .default
+                alerts.append(PendingShiftAlert(
+                    id: "shift-bedtime-\(offset)-\(Int(nextDay.timeIntervalSince1970))",
+                    title: "明日班次：\(nextEntry.rawShiftLabel) · \(nextEntry.shiftType.rawValue)",
+                    body: lines.joined(separator: " "),
+                    comps: comps
+                ))
+            }
+        }
 
-                let id = "shift-bedtime-\(offset)-\(Int(nextDay.timeIntervalSince1970))"
-                let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
-                let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
-                center.add(request)
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let existing = await center.pendingNotificationRequests()
+            let idsToRemove = existing.map(\.identifier).filter { $0.hasPrefix("shift-bedtime-") }
+            if !idsToRemove.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: idsToRemove)
+            }
+            for alert in alerts {
+                let content = UNMutableNotificationContent()
+                content.title = alert.title
+                content.body = alert.body
+                content.sound = .default
+                let trigger = UNCalendarNotificationTrigger(dateMatching: alert.comps, repeats: false)
+                let request = UNNotificationRequest(identifier: alert.id, content: content, trigger: trigger)
+                try? await center.add(request)
             }
         }
     }

@@ -81,6 +81,18 @@ final class HomeDeskLayoutManager {
         configs = Self.defaultConfigs
     }
 
+    func reloadFromDefaults() {
+        if let data = UserDefaults.standard.data(forKey: Self.storageKey),
+           let decoded = try? JSONDecoder().decode([HomeDeskModuleConfig].self, from: data),
+           !decoded.isEmpty {
+            var merged = decoded
+            for def in Self.defaultConfigs where !merged.contains(where: { $0.module == def.module }) {
+                merged.append(def)
+            }
+            configs = merged
+        }
+    }
+
     private func save() {
         if let data = try? JSONEncoder().encode(configs) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
