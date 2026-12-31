@@ -79,6 +79,14 @@ final class MediaMemoItem {
     var createdAt: Date
     var completedAt: Date?
 
+    // SwiftData 轻量迁移安全：所有新增字段均提供默认值或可选类型
+    var coverImageURL: String = ""
+    var customCoverData: Data? = nil
+    var releaseYear: String = ""
+    var ratingText: String = ""
+    var creatorCredit: String = ""
+    var summaryText: String = ""
+
     init(
         id: UUID = UUID(),
         title: String,
@@ -89,7 +97,13 @@ final class MediaMemoItem {
         tags: [String] = [],
         isPinned: Bool = false,
         createdAt: Date = .now,
-        completedAt: Date? = nil
+        completedAt: Date? = nil,
+        coverImageURL: String = "",
+        customCoverData: Data? = nil,
+        releaseYear: String = "",
+        ratingText: String = "",
+        creatorCredit: String = "",
+        summaryText: String = ""
     ) {
         self.id = id
         self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -101,6 +115,12 @@ final class MediaMemoItem {
         self.isPinned = isPinned
         self.createdAt = createdAt
         self.completedAt = completedAt
+        self.coverImageURL = coverImageURL
+        self.customCoverData = customCoverData
+        self.releaseYear = releaseYear
+        self.ratingText = ratingText
+        self.creatorCredit = creatorCredit
+        self.summaryText = summaryText
     }
 
     var kind: MediaKind {

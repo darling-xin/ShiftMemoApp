@@ -1,14 +1,12 @@
 import SwiftUI
 import SwiftData
 import Observation
+import ImageIO
 #if canImport(UIKit)
 import UIKit
 #endif
-#if canImport(CoreMotion)
-import CoreMotion
-#endif
 
-// MARK: - Folia 磁贴样式选项（对应 folia-major 的 grid3dCardStyle）
+// MARK: - Folia 磁贴样式选项
 
 enum FoliaTileCardStyle: String, CaseIterable, Identifiable {
     case immersiveCover = "沉浸封面"
@@ -24,7 +22,7 @@ enum FoliaTileCardStyle: String, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - 封面缓存与主色调提取（ExploreLight + fallbackTint）
+// MARK: - 封面缓存与后台下采样（<=360px，保障 60fps 滑动）
 
 @MainActor
 @Observable
@@ -37,11 +35,7 @@ final class TileCoverImageStore {
 
     private init() {
         imageCache.countLimit = 80
-    }
-
-    func cachedImage(for key: String) -> UIImage? {
-        guard !key.isEmpty else { return nil }
-        return imageCache.object(forKey: key as NSString)
+        imageCache.totalCostLimit = 32 * 1024 * 1024
     }
 
     func tint(for item: WishBuyItem) -> Color {
@@ -56,13 +50,14 @@ final class TileCoverImageStore {
         if let customData = item.customCoverData {
             let key = "data:\(item.id.uuidString):\(customData.count)"
             if let cached = imageCache.object(forKey: key as NSString) {
-                let color = tintCache[key] ?? Self.extractDominantColor(from: cached) ?? Self.fallbackTint(for: item.id.uuidString)
-                tintCache[key] = color
+                let color = tintCache[key] ?? Self.fallbackTint(for: item.id.uuidString)
                 return (cached, color)
             }
-            if let img = UIImage(data: customData) {
-                imageCache.setObject(img, forKey: key as NSString)
-                let color = Self.extractDominantColor(from: img) ?? Self.fallbackTint(for: item.id.uuidString)
+            let decoded = await Self.downsampleAndTint(data: customData, maxPixel: 360)
+            if let img = decoded.image {
+                let cost = Int(img.size.width * img.size.height * 4)
+                imageCache.setObject(img, forKey: key as NSString, cost: cost)
+                let color = decoded.tint ?? Self.fallbackTint(for: item.id.uuidString)
                 tintCache[key] = color
                 return (img, color)
             }
@@ -70,13 +65,11 @@ final class TileCoverImageStore {
 
         let urlStr = item.coverImageURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !urlStr.isEmpty, let url = URL(string: urlStr) else {
-            let fallback = Self.fallbackTint(for: item.id.uuidString)
-            return (nil, fallback)
+            return (nil, Self.fallbackTint(for: item.id.uuidString))
         }
 
         if let cached = imageCache.object(forKey: urlStr as NSString) {
-            let color = tintCache[urlStr] ?? Self.extractDominantColor(from: cached) ?? Self.fallbackTint(for: item.id.uuidString)
-            tintCache[urlStr] = color
+            let color = tintCache[urlStr] ?? Self.fallbackTint(for: item.id.uuidString)
             return (cached, color)
         }
 
@@ -93,18 +86,26 @@ final class TileCoverImageStore {
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
                 forHTTPHeaderField: "User-Agent"
             )
+            let lower = urlStr.lowercased()
+            if lower.contains("360buyimg") || lower.contains("jd.com") {
+                request.setValue("https://item.jd.com/", forHTTPHeaderField: "Referer")
+            } else if lower.contains("alicdn") || lower.contains("taobao") || lower.contains("tmall") {
+                request.setValue("https://item.taobao.com/", forHTTPHeaderField: "Referer")
+            }
             let (data, response) = try await URLSession.shared.data(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 return (nil, Self.fallbackTint(for: item.id.uuidString))
             }
-            if let img = UIImage(data: data) {
-                imageCache.setObject(img, forKey: urlStr as NSString)
-                let color = Self.extractDominantColor(from: img) ?? Self.fallbackTint(for: item.id.uuidString)
+            let decoded = await Self.downsampleAndTint(data: data, maxPixel: 360)
+            if let img = decoded.image {
+                let cost = Int(img.size.width * img.size.height * 4)
+                imageCache.setObject(img, forKey: urlStr as NSString, cost: cost)
+                let color = decoded.tint ?? Self.fallbackTint(for: item.id.uuidString)
                 tintCache[urlStr] = color
                 return (img, color)
             }
         } catch {
-            // 静默回退到 Folia 风格确定性色相底色
+            // 静默回退到确定性色相
         }
 
         return (nil, Self.fallbackTint(for: item.id.uuidString))
@@ -120,18 +121,34 @@ final class TileCoverImageStore {
         return item.id.uuidString
     }
 
-    /// 与 folia-major RadioCard.tsx 一致的确定性 HSL 兜底色相
     static func fallbackTint(for id: String) -> Color {
         var sum = 0
         for scalar in id.unicodeScalars {
             sum += Int(scalar.value)
         }
         let hue = Double(abs(sum) % 360) / 360.0
-        return Color(hue: hue, saturation: 0.56, brightness: 0.58)
+        return Color(hue: hue, saturation: 0.44, brightness: 0.56)
     }
 
-    private static func extractDominantColor(from image: UIImage) -> Color? {
-        guard let cgImage = image.cgImage else { return nil }
+    private static func downsampleAndTint(data: Data, maxPixel: Int) async -> (image: UIImage?, tint: Color?) {
+        await Task.detached(priority: .userInitiated) { () -> (UIImage?, Color?) in
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                return (nil, nil)
+            }
+            let uiImage = UIImage(cgImage: cgImage)
+            let tint = extractDominantColor(from: cgImage)
+            return (uiImage, tint)
+        }.value
+    }
+
+    private static func extractDominantColor(from cgImage: CGImage) -> Color? {
         let sampleSize = 8
         var pixels = [UInt8](repeating: 0, count: sampleSize * sampleSize * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -161,7 +178,6 @@ final class TileCoverImageStore {
             let maxC = max(r, max(g, b))
             let minC = min(r, min(g, b))
             let sat = maxC > 0 ? (maxC - minC) / maxC : 0
-            // 优先采样更有色相的像素，过滤纯白商品底和纯黑阴影
             let weight = (maxC > 0.94 && sat < 0.08) || maxC < 0.08 ? 0.15 : (0.5 + sat * 2.5)
             weightedR += r * weight
             weightedG += g * weight
@@ -170,78 +186,17 @@ final class TileCoverImageStore {
         }
 
         guard totalWeight > 0 else { return nil }
-        let avgR = weightedR / totalWeight
-        let avgG = weightedG / totalWeight
-        let avgB = weightedB / totalWeight
-
         var h: CGFloat = 0
         var s: CGFloat = 0
         var v: CGFloat = 0
         var a: CGFloat = 0
-        UIColor(red: avgR, green: avgG, blue: avgB, alpha: 1.0).getHue(&h, saturation: &s, brightness: &v, alpha: &a)
-        return Color(hue: Double(h), saturation: min(max(Double(s) * 1.15, 0.36), 0.78), brightness: min(max(Double(v), 0.42), 0.76))
+        UIColor(red: weightedR / totalWeight, green: weightedG / totalWeight, blue: weightedB / totalWeight, alpha: 1.0)
+            .getHue(&h, saturation: &s, brightness: &v, alpha: &a)
+        return Color(hue: Double(h), saturation: min(max(Double(s) * 1.05, 0.30), 0.66), brightness: min(max(Double(v), 0.40), 0.72))
     }
 }
 
-// MARK: - 陀螺仪 3D 视差倾斜引擎（仅在磁贴墙可见且未开启 Reduce Motion 时运行）
-
-@MainActor
-@Observable
-final class FoliaMotionTiltManager {
-    var tiltX: Double = 0 // -1...1 左右
-    var tiltY: Double = 0 // -1...1 上下
-
-    #if canImport(CoreMotion)
-    private let motionManager = CMMotionManager()
-    private var baseRoll: Double?
-    private var basePitch: Double?
-    #endif
-    private var isActive = false
-
-    func start(reduceMotion: Bool) {
-        guard !reduceMotion, !isActive else { return }
-        #if canImport(CoreMotion)
-        guard motionManager.isDeviceMotionAvailable else { return }
-        isActive = true
-        baseRoll = nil
-        basePitch = nil
-        motionManager.deviceMotionUpdateInterval = 1.0 / 30.0
-        motionManager.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
-            guard let self, let data else { return }
-            let roll = data.attitude.roll
-            let pitch = data.attitude.pitch
-            if self.baseRoll == nil || self.basePitch == nil {
-                self.baseRoll = roll
-                self.basePitch = pitch
-            }
-            let dRoll = roll - (self.baseRoll ?? 0)
-            let dPitch = pitch - (self.basePitch ?? 0)
-            // 慢慢回正基准姿态，避免改变握持姿势后磁贴一直偏向一侧
-            self.baseRoll = (self.baseRoll ?? roll) * 0.985 + roll * 0.015
-            self.basePitch = (self.basePitch ?? pitch) * 0.985 + pitch * 0.015
-
-            let nx = max(-1.0, min(1.0, dRoll / 0.38))
-            let ny = max(-1.0, min(1.0, dPitch / 0.38))
-            self.tiltX = self.tiltX * 0.75 + nx * 0.25
-            self.tiltY = self.tiltY * 0.75 + ny * 0.25
-        }
-        #endif
-    }
-
-    func stop() {
-        guard isActive else { return }
-        isActive = false
-        #if canImport(CoreMotion)
-        motionManager.stopDeviceMotionUpdates()
-        baseRoll = nil
-        basePitch = nil
-        #endif
-        tiltX = 0
-        tiltY = 0
-    }
-}
-
-// MARK: - 无闪烁 180° 3D 翻牌修饰器（精确在 90° 处切换正/背面）
+// MARK: - 无闪烁 180° 3D 翻牌修饰器
 
 private struct FlipFaceModifier: ViewModifier, Animatable {
     var angle: Double
@@ -262,14 +217,14 @@ private struct FlipFaceModifier: ViewModifier, Animatable {
             .rotation3DEffect(
                 .degrees(isBack ? angle + 180 : angle),
                 axis: (x: 0, y: 1, z: 0),
-                perspective: 0.46
+                perspective: 0.48
             )
             .opacity(visible ? 1 : 0)
             .allowsHitTesting(visible)
     }
 }
 
-// MARK: - Folia 风格可交互收藏商品磁贴
+// MARK: - 60fps 拟物挂钩收藏磁贴（按需挂载背面 + 缓存 JSON 解码 + 零 30Hz 重绘）
 
 struct FoliaWishTileView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -277,7 +232,6 @@ struct FoliaWishTileView: View {
 
     let item: WishBuyItem
     let cardStyle: FoliaTileCardStyle
-    let tiltManager: FoliaMotionTiltManager
     let isFocused: Bool
     let isRefreshingPrice: Bool
 
@@ -291,15 +245,16 @@ struct FoliaWishTileView: View {
     let onDelete: () -> Void
 
     @State private var isFlipped: Bool = false
+    @State private var isAnimatingFlip: Bool = false
     @State private var loadedImage: UIImage?
     @State private var dominantTint: Color
-    @State private var discRotation: Double = 0
     @State private var flipHapticTrigger: Int = 0
+    @State private var cachedHistory: [WishPricePoint] = []
+    @State private var cachedQuotes: [PlatformPriceQuote] = []
 
     init(
         item: WishBuyItem,
         cardStyle: FoliaTileCardStyle,
-        tiltManager: FoliaMotionTiltManager,
         isFocused: Bool,
         isRefreshingPrice: Bool,
         onFocus: @escaping () -> Void,
@@ -313,7 +268,6 @@ struct FoliaWishTileView: View {
     ) {
         self.item = item
         self.cardStyle = cardStyle
-        self.tiltManager = tiltManager
         self.isFocused = isFocused
         self.isRefreshingPrice = isRefreshingPrice
         self.onFocus = onFocus
@@ -327,55 +281,68 @@ struct FoliaWishTileView: View {
         self._dominantTint = State(initialValue: TileCoverImageStore.shared.tint(for: item))
     }
 
-    private var nx: Double { reduceMotion ? 0 : tiltManager.tiltX }
-    private var ny: Double { reduceMotion ? 0 : tiltManager.tiltY }
     private var cardHeight: CGFloat { cardStyle == .polaroid ? 248 : 226 }
-    private var cardCornerRadius: CGFloat { cardStyle == .polaroid ? 18 : 20 }
+    private var cardCornerRadius: CGFloat { cardStyle == .polaroid ? 16 : 18 }
+
+    private var effectiveHistoricalLow: Double? {
+        var vals: [Double] = []
+        if let low = item.historicalLowPrice, low > 0 { vals.append(low) }
+        for pt in cachedHistory where pt.price > 0 { vals.append(pt.price) }
+        for q in cachedQuotes where q.price > 0 { vals.append(q.price) }
+        return vals.min()
+    }
+
+    private var computedVerdict: WishPriceVerdict {
+        guard item.estimatedPrice > 0 else { return .tracking }
+        if let target = item.targetPrice, target > 0, item.estimatedPrice <= target {
+            return .targetReached
+        }
+        guard let low = effectiveHistoricalLow, low > 0 else { return .tracking }
+        if item.estimatedPrice <= low * 1.005 { return .historicalLow }
+        if item.estimatedPrice <= low * 1.12 { return .nearLow }
+        return .waitPromo
+    }
 
     var body: some View {
-        ZStack(alignment: .center) {
-            // Folia 标志性露边黑胶唱片 / 价格雷达盘（.explore-record）
-            if item.isFavoriteTile && !isFlipped {
-                peekingVinylDisc
-                    .offset(x: isFocused ? 18 : 13, y: cardStyle == .polaroid ? -18 : -4)
-                    .rotation3DEffect(
-                        .degrees(ny * -6),
-                        axis: (x: 1, y: 0, z: 0),
-                        perspective: 0.45
-                    )
-                    .allowsHitTesting(false)
-            }
+        let verdict = computedVerdict
+        let isHistLow = verdict == .historicalLow || verdict == .targetReached
 
-            // 正背面 3D 双面翻牌主体（RadioCard 机制）
-            ZStack {
-                frontFace
-                    .modifier(FlipFaceModifier(angle: isFlipped ? 180 : 0, isBack: false))
+        VStack(spacing: 0) {
+            // 顶部拉丝金属挂钩夹具（对应 Demo）
+            metalHangingClip
+                .zIndex(2)
 
-                backFace
-                    .modifier(FlipFaceModifier(angle: isFlipped ? 180 : 0, isBack: true))
+            ZStack(alignment: .center) {
+                if item.isFavoriteTile && !isFlipped {
+                    peekingVinylDisc
+                        .offset(x: isFocused ? 14 : 10, y: cardStyle == .polaroid ? -14 : -2)
+                        .allowsHitTesting(false)
+                }
+
+                ZStack {
+                    frontFace(verdict: verdict)
+                        .modifier(FlipFaceModifier(angle: isFlipped ? 180 : 0, isBack: false))
+
+                    // 仅在翻转或翻转动画期间挂载背面，避免离屏毛玻璃/折线常驻消耗 GPU
+                    if isFlipped || isAnimatingFlip {
+                        backFace
+                            .modifier(FlipFaceModifier(angle: isFlipped ? 180 : 0, isBack: true))
+                    }
+                }
+                .frame(height: cardHeight)
+                .shadow(
+                    color: isHistLow
+                        ? AppTheme.positive.opacity(colorScheme == .dark ? 0.32 : 0.22)
+                        : Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08),
+                    radius: isFocused ? 10 : 6,
+                    x: 0,
+                    y: isFocused ? 5 : 3
+                )
+                .opacity(item.isPurchased ? 0.72 : 1.0)
             }
-            .frame(height: cardHeight)
-            .shadow(
-                color: dominantTint.opacity(isFocused ? (colorScheme == .dark ? 0.48 : 0.34) : (colorScheme == .dark ? 0.30 : 0.16)),
-                radius: isFocused ? 18 : 10,
-                x: CGFloat(-nx * 6),
-                y: CGFloat(8 - ny * 4)
-            )
-            // 随陀螺仪 3D 透视倾斜（perspective: 0.45，最大 ~9°）
-            .rotation3DEffect(
-                .degrees(nx * 9.0),
-                axis: (x: 0, y: 1, z: 0),
-                perspective: 0.45
-            )
-            .rotation3DEffect(
-                .degrees(-ny * 9.0),
-                axis: (x: 1, y: 0, z: 0),
-                perspective: 0.45
-            )
-            .scaleEffect(item.isPurchased ? 0.98 : 1.0)
-            .opacity(item.isPurchased ? 0.72 : 1.0)
+            .padding(.trailing, item.isFavoriteTile ? 8 : 0)
+            .offset(y: -4)
         }
-        .padding(.trailing, item.isFavoriteTile ? 10 : 0)
         .contentShape(RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
         .onTapGesture(count: 2) {
             onFocus()
@@ -386,182 +353,153 @@ struct FoliaWishTileView: View {
             toggleFlip()
         }
         .contextMenu {
-            Button {
-                onOpenCompare()
-            } label: {
+            Button { onOpenCompare() } label: {
                 Label("全网比价与查史低", systemImage: "chart.xyaxis.line")
             }
-
-            Button {
-                onRefreshPrice()
-            } label: {
+            Button { onRefreshPrice() } label: {
                 Label("刷新最新价格", systemImage: "arrow.clockwise")
             }
-
             if item.preferredLinkURL != nil {
-                Button {
-                    onOpenOriginalLink()
-                } label: {
+                Button { onOpenOriginalLink() } label: {
                     Label("打开商品链接", systemImage: "safari")
                 }
             }
-
-            Button {
-                onToggleFavorite()
-            } label: {
+            Button { onToggleFavorite() } label: {
                 Label(item.isFavoriteTile ? "移出收藏磁贴" : "加入收藏磁贴", systemImage: item.isFavoriteTile ? "star.slash" : "star.fill")
             }
-
-            Button {
-                onTogglePurchased()
-            } label: {
+            Button { onTogglePurchased() } label: {
                 Label(item.isPurchased ? "移回待买" : "标记已买", systemImage: item.isPurchased ? "arrow.uturn.backward.circle" : "checkmark.circle")
             }
-
-            Button {
-                onEdit()
-            } label: {
+            Button { onEdit() } label: {
                 Label("编辑商品与封面", systemImage: "pencil")
             }
-
             Divider()
-
-            Button(role: .destructive) {
-                onDelete()
-            } label: {
+            Button(role: .destructive) { onDelete() } label: {
                 Label("删除", systemImage: "trash")
             }
         }
         .sensoryFeedback(.impact(weight: .light), trigger: flipHapticTrigger)
+        .onAppear {
+            decodeCachedJSON()
+        }
+        .onChange(of: item.priceHistoryJSON) { _, _ in
+            decodeCachedJSON()
+        }
+        .onChange(of: item.platformQuotesJSON) { _, _ in
+            decodeCachedJSON()
+        }
         .task(id: "\(item.coverImageURL)-\(item.customCoverData?.count ?? 0)") {
             let loaded = await TileCoverImageStore.shared.loadIfNeeded(for: item)
             loadedImage = loaded.image
             dominantTint = loaded.tint
         }
-        .onChange(of: isRefreshingPrice) { _, refreshing in
-            if refreshing && !reduceMotion {
-                withAnimation(.linear(duration: 2.2).repeatForever(autoreverses: false)) {
-                    discRotation = 360
-                }
-            } else {
-                withAnimation(.easeOut(duration: 0.4)) {
-                    discRotation = 0
-                }
-            }
-        }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(item.name)，\(item.platform.rawValue)，当前价 \(Int(item.estimatedPrice.rounded())) 元，\(item.priceVerdict.label)")
-        .accessibilityHint("轻点翻转查看价格走势与比价操作，双击打开历史低价曲线浏览器")
+        .accessibilityLabel("\(item.name)，\(item.platform.rawValue)，当前价 \(Int(item.estimatedPrice.rounded())) 元，\(verdict.label)")
+        .accessibilityHint("轻点翻转查看价格走势与比价操作，双击打开历史低价曲线")
+    }
+
+    private func decodeCachedJSON() {
+        cachedHistory = item.priceHistory
+        cachedQuotes = item.platformQuotes
     }
 
     private func toggleFlip() {
         flipHapticTrigger += 1
+        isAnimatingFlip = true
         if reduceMotion {
             withAnimation(AppMotion.reduced) {
                 isFlipped.toggle()
             }
+            isAnimatingFlip = false
         } else {
-            withAnimation(.spring(duration: 0.52, bounce: 0.14)) {
+            withAnimation(.snappy(duration: 0.42, extraBounce: 0.04)) {
                 isFlipped.toggle()
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 460_000_000)
+                isAnimatingFlip = false
             }
         }
     }
 
-    // MARK: - 露边唱片 / 价格雷达盘（Folia .explore-record）
+    // MARK: - 顶部金属挂钩夹具
+
+    private var metalHangingClip: some View {
+        ZStack {
+            Capsule()
+                .fill(
+                    LinearGradient(
+                        colors: [AppTheme.metalLight, AppTheme.metalDark],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .frame(width: 28, height: 10)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.22 : 0.7), lineWidth: 0.8)
+                )
+            Circle()
+                .fill(AppTheme.bg)
+                .frame(width: 4, height: 4)
+        }
+        .shadow(color: Color.black.opacity(0.16), radius: 1.5, x: 0, y: 1)
+    }
+
+    // MARK: - 露边唱片（轻量化绘制，无动画常驻旋转）
 
     private var peekingVinylDisc: some View {
         ZStack {
             Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            Color(white: 0.10),
-                            Color(white: 0.06),
-                            Color(white: 0.13),
-                            Color(white: 0.05),
-                            Color(white: 0.12),
-                            Color(white: 0.04)
-                        ],
-                        center: .center,
-                        startRadius: 12,
-                        endRadius: 68
-                    )
-                )
-            // 唱片纹路细环
+                .fill(Color(white: 0.08))
             Circle()
                 .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
                 .padding(14)
             Circle()
                 .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
-                .padding(24)
+                .padding(26)
             Circle()
-                .strokeBorder(Color.white.opacity(0.05), lineWidth: 1)
-                .padding(34)
-
-            // 锥形双反光高光
+                .fill(dominantTint.opacity(0.86))
+                .frame(width: 32, height: 32)
             Circle()
-                .fill(
-                    AngularGradient(
-                        colors: [
-                            .clear,
-                            Color.white.opacity(0.18),
-                            .clear,
-                            .clear,
-                            Color.white.opacity(0.16),
-                            .clear
-                        ],
-                        center: .center,
-                        angle: .degrees(25)
-                    )
-                )
-            // 中心主题色圆心标签
-            Circle()
-                .fill(dominantTint.opacity(0.88))
-                .frame(width: 34, height: 34)
-            Circle()
-                .fill(Color.black.opacity(0.82))
+                .fill(Color.black.opacity(0.85))
                 .frame(width: 8, height: 8)
             Circle()
-                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8)
         }
-        .frame(width: 128, height: 128)
+        .frame(width: 118, height: 118)
         .frame(maxWidth: .infinity, alignment: .trailing)
-        .rotationEffect(.degrees(discRotation))
     }
 
-    // MARK: - 正面（沉浸封面 / 拍立得）
+    // MARK: - 正面（沉浸封面 / 拍立得 + 史低翡翠发光边）
 
-    private var frontFace: some View {
-        Group {
+    private func frontFace(verdict: WishPriceVerdict) -> some View {
+        let isHistLow = verdict == .historicalLow || verdict == .targetReached
+        return Group {
             if cardStyle == .polaroid {
-                polaroidFront
+                polaroidFront(verdict: verdict, isHistLow: isHistLow)
             } else {
-                immersiveFront
+                immersiveFront(verdict: verdict, isHistLow: isHistLow)
             }
         }
     }
 
-    private var immersiveFront: some View {
+    private func immersiveFront(verdict: WishPriceVerdict, isHistLow: Bool) -> some View {
         ZStack(alignment: .bottomLeading) {
             coverArtwork
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
 
-            // 底部可读性渐变遮罩
             LinearGradient(
                 colors: [
-                    Color.black.opacity(0.05),
-                    Color.black.opacity(0.22),
+                    Color.black.opacity(0.02),
+                    Color.black.opacity(0.18),
                     Color.black.opacity(0.76)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
             )
 
-            // 动态追光玻璃高光（Folia .explore-sheen）
-            sheenOverlay
-
-            // 悬浮顶部徽章层（.explore-float +6pt 视差浮动）
             VStack(spacing: 0) {
                 HStack(alignment: .top, spacing: 4) {
                     platformPill
@@ -569,14 +507,11 @@ struct FoliaWishTileView: View {
                     favoriteButton
                 }
                 .padding(10)
-                .offset(x: CGFloat(nx * 5), y: CGFloat(ny * 5))
 
                 Spacer()
 
-                // 底部标题 + 价格 + 史低差价
                 VStack(alignment: .leading, spacing: 4) {
-                    verdictPill
-                        .offset(x: CGFloat(nx * 3.5), y: CGFloat(ny * 3.5))
+                    verdictPill(verdict: verdict)
 
                     Text(item.name)
                         .font(.subheadline.weight(.semibold))
@@ -585,15 +520,30 @@ struct FoliaWishTileView: View {
                         .multilineTextAlignment(.leading)
 
                     HStack(alignment: .lastTextBaseline, spacing: 6) {
-                        Text("¥\(Int(item.estimatedPrice.rounded()))")
-                            .font(.headline.weight(.bold).monospacedDigit())
-                            .foregroundStyle(Color.white)
+                        // 全息/牛皮纸质感价格标签
+                        Text("¥\(formatPrice(item.estimatedPrice))")
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(isHistLow ? Color(red: 0.04, green: 0.24, blue: 0.14) : Color(red: 0.12, green: 0.11, blue: 0.09))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(
+                                        LinearGradient(
+                                            colors: isHistLow
+                                                ? [Color(red: 0.72, green: 0.96, blue: 0.84), Color(red: 0.56, green: 0.90, blue: 0.75)]
+                                                : [Color(red: 0.99, green: 0.97, blue: 0.93), Color(red: 0.93, green: 0.89, blue: 0.82)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        )
+                                    )
+                            )
                             .contentTransition(.numericText())
 
                         if let lowText = historicalLowCaption {
                             Text(lowText)
                                 .font(.caption2.monospacedDigit())
-                                .foregroundStyle(Color.white.opacity(0.80))
+                                .foregroundStyle(Color.white.opacity(0.84))
                                 .lineLimit(1)
                         }
 
@@ -609,21 +559,15 @@ struct FoliaWishTileView: View {
         .overlay(
             RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
                 .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(isFocused ? 0.65 : 0.34),
-                            dominantTint.opacity(isFocused ? 0.55 : 0.16),
-                            Color.white.opacity(0.12)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: isFocused ? 1.5 : 1.0
+                    isHistLow
+                        ? AppTheme.positive.opacity(0.82)
+                        : Color.white.opacity(isFocused ? 0.58 : 0.26),
+                    lineWidth: isHistLow ? 2.0 : 1.0
                 )
         )
     }
 
-    private var polaroidFront: some View {
+    private func polaroidFront(verdict: WishPriceVerdict, isHistLow: Bool) -> some View {
         VStack(spacing: 0) {
             ZStack(alignment: .topLeading) {
                 coverArtwork
@@ -631,47 +575,43 @@ struct FoliaWishTileView: View {
                     .frame(height: 148)
                     .clipped()
 
-                sheenOverlay
-
                 HStack {
                     platformPill
                     Spacer(minLength: 4)
                     favoriteButton
                 }
                 .padding(8)
-                .offset(x: CGFloat(nx * 4.5), y: CGFloat(ny * 4.5))
 
                 VStack {
                     Spacer()
                     HStack {
-                        verdictPill
+                        verdictPill(verdict: verdict)
                         Spacer()
                     }
                     .padding(8)
                 }
-                .offset(x: CGFloat(nx * 3), y: CGFloat(ny * 3))
             }
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .padding(8)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.name)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(colorScheme == .dark ? Color.white : Color(red: 0.10, green: 0.10, blue: 0.12))
+                    .foregroundStyle(AppTheme.textPrimary)
                     .lineLimit(2)
 
                 Spacer(minLength: 0)
 
                 HStack(alignment: .lastTextBaseline, spacing: 4) {
-                    Text("¥\(Int(item.estimatedPrice.rounded()))")
+                    Text("¥\(formatPrice(item.estimatedPrice))")
                         .font(.subheadline.weight(.bold).monospacedDigit())
-                        .foregroundStyle(dominantTint)
+                        .foregroundStyle(isHistLow ? AppTheme.positive : AppTheme.accent)
                         .contentTransition(.numericText())
 
-                    if let low = item.effectiveHistoricalLow, low > 0 {
-                        Text("史低¥\(Int(low.rounded()))")
+                    if let low = effectiveHistoricalLow, low > 0 {
+                        Text("史低¥\(formatPrice(low))")
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(Color.secondary)
+                            .foregroundStyle(AppTheme.textMuted)
                             .lineLimit(1)
                     }
 
@@ -686,43 +626,37 @@ struct FoliaWishTileView: View {
         }
         .background(
             RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
-                .fill(colorScheme == .dark ? Color(red: 0.14, green: 0.14, blue: 0.16) : Color(red: 0.99, green: 0.985, blue: 0.975))
+                .fill(AppTheme.paper)
         )
         .overlay(
             RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
                 .strokeBorder(
-                    isFocused ? dominantTint.opacity(0.65) : AppTheme.hairline,
-                    lineWidth: isFocused ? 1.5 : 1.0
+                    isHistLow ? AppTheme.positive.opacity(0.78) : (isFocused ? AppTheme.accent.opacity(0.55) : AppTheme.hairline),
+                    lineWidth: isHistLow ? 2.0 : 1.0
                 )
         )
     }
 
-    // MARK: - 背面（棱纹毛玻璃 + 历史价格走势图 + 跨平台报价 + 快捷操作）
+    // MARK: - 背面（轻量化单层棱纹 Canvas + 历史走势 + 快捷按钮）
 
     private var backFace: some View {
         ZStack {
-            // 模糊封面底色
-            coverArtwork
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .blur(radius: 24)
-                .scaleEffect(1.25)
+            RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+                .fill(AppTheme.paperBack)
 
-            // 毛玻璃 + 纵向棱纹玻璃质感（参考 RadioCard 背面）
-            Rectangle()
-                .fill(.ultraThinMaterial)
-
-            HStack(spacing: 5) {
-                ForEach(0..<18, id: \.self) { _ in
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.08), Color.clear, Color.black.opacity(0.06)],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
+            // 单次绘制极淡纵向棱纹（替代 18 个 LinearGradient 视图 + 24pt 动态 Blur）
+            Canvas { ctx, size in
+                let step: CGFloat = 10
+                var x: CGFloat = 0
+                let ribColor = (colorScheme == .dark ? Color.white : Color.black).opacity(0.035)
+                while x < size.width {
+                    ctx.fill(Path(CGRect(x: x, y: 0, width: 2, height: size.height)), with: .color(ribColor))
+                    x += step
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
             .allowsHitTesting(false)
 
-            // 内容区
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .top, spacing: 6) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -730,40 +664,38 @@ struct FoliaWishTileView: View {
                             .font(.caption.weight(.bold))
                             .foregroundStyle(AppTheme.textPrimary)
                             .lineLimit(1)
-                        Text(item.historicalLowNote.isEmpty ? "点比价按钮查看全历史曲线" : item.historicalLowNote)
+                        Text(item.historicalLowNote.isEmpty ? "点比价查看完整曲线" : item.historicalLowNote)
                             .font(.system(size: 10))
                             .foregroundStyle(AppTheme.textSecondary)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 2)
-                    flipIconButton(tint: AppTheme.textPrimary, bg: AppTheme.card.opacity(0.65))
+                    flipIconButton(tint: AppTheme.textPrimary, bg: AppTheme.card)
                 }
 
-                // 历史价格折线 Sparkline
                 WishPriceSparklineView(
-                    points: item.priceHistory,
+                    points: cachedHistory,
                     currentPrice: item.estimatedPrice,
-                    historicalLow: item.effectiveHistoricalLow,
+                    historicalLow: effectiveHistoricalLow,
                     tint: dominantTint
                 )
                 .frame(height: 68)
 
-                // 跨平台比价参考标签
-                if !item.platformQuotes.isEmpty {
+                if !cachedQuotes.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 4) {
-                            ForEach(item.platformQuotes.prefix(3)) { quote in
+                            ForEach(cachedQuotes.prefix(3)) { quote in
                                 HStack(spacing: 3) {
                                     Circle()
                                         .fill(quote.platform.brandColor)
                                         .frame(width: 5, height: 5)
-                                    Text("\(quote.platform.shortLabel) ¥\(Int(quote.price.rounded()))")
+                                    Text("\(quote.platform.shortLabel) ¥\(formatPrice(quote.price))")
                                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
                                         .foregroundStyle(AppTheme.textPrimary)
                                 }
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
-                                .background(Capsule().fill(AppTheme.card.opacity(0.75)))
+                                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(AppTheme.card))
                             }
                         }
                     }
@@ -779,10 +711,9 @@ struct FoliaWishTileView: View {
 
                 Spacer(minLength: 0)
 
-                // 4 枚快捷触控按钮
                 HStack(spacing: 6) {
                     backActionButton(title: "比价", icon: "chart.xyaxis.line", highlight: true, action: onOpenCompare)
-                    backActionButton(title: isRefreshingPrice ? "..." : "刷新", icon: "arrow.clockwise", highlight: false, action: onRefreshPrice)
+                    backActionButton(title: isRefreshingPrice ? "…" : "刷新", icon: "arrow.clockwise", highlight: false, action: onRefreshPrice)
                     backActionButton(title: "直达", icon: "safari", highlight: false, action: {
                         if item.preferredLinkURL != nil {
                             onOpenOriginalLink()
@@ -798,7 +729,7 @@ struct FoliaWishTileView: View {
         .clipShape(RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
-                .strokeBorder(dominantTint.opacity(0.45), lineWidth: 1.2)
+                .strokeBorder(AppTheme.hairline, lineWidth: 1)
         )
     }
 
@@ -808,9 +739,9 @@ struct FoliaWishTileView: View {
         ZStack {
             LinearGradient(
                 colors: [
-                    dominantTint.opacity(0.95),
+                    dominantTint.opacity(0.92),
                     dominantTint.opacity(0.62),
-                    Color(red: 0.10, green: 0.11, blue: 0.16)
+                    Color(red: 0.14, green: 0.13, blue: 0.12)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
@@ -821,40 +752,18 @@ struct FoliaWishTileView: View {
                     .resizable()
                     .aspectRatio(contentMode: .fill)
             } else {
-                // 无封面图时的精致符号海报构图
                 ZStack {
                     Circle()
-                        .fill(Color.white.opacity(0.14))
-                        .frame(width: 96, height: 96)
-                        .offset(x: 24, y: -22)
-
-                    Circle()
-                        .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
-                        .frame(width: 120, height: 120)
-                        .offset(x: -36, y: 18)
-
+                        .fill(Color.white.opacity(0.12))
+                        .frame(width: 88, height: 88)
+                        .offset(x: 20, y: -20)
                     Image(systemName: groupSymbol(for: item.groupName))
-                        .font(.system(size: 46, weight: .light))
-                        .foregroundStyle(Color.white.opacity(0.88))
-                        .offset(x: CGFloat(nx * 4), y: CGFloat(ny * 4 - 16))
+                        .font(.system(size: 42, weight: .light))
+                        .foregroundStyle(Color.white.opacity(0.86))
+                        .offset(y: -14)
                 }
             }
         }
-    }
-
-    private var sheenOverlay: some View {
-        RadialGradient(
-            colors: [
-                Color.white.opacity(0.28),
-                Color.white.opacity(0.06),
-                Color.clear
-            ],
-            center: UnitPoint(x: 0.5 + nx * 0.45, y: 0.35 + ny * 0.45),
-            startRadius: 4,
-            endRadius: 150
-        )
-        .blendMode(.plusLighter)
-        .allowsHitTesting(false)
     }
 
     private var platformPill: some View {
@@ -867,22 +776,21 @@ struct FoliaWishTileView: View {
                 .foregroundStyle(Color.white)
         }
         .padding(.horizontal, 7)
-        .padding(.vertical, 3.5)
-        .background(Capsule().fill(Color.black.opacity(0.50)))
+        .padding(.vertical, 3)
+        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.black.opacity(0.55)))
     }
 
-    private var verdictPill: some View {
-        let verdict = item.priceVerdict
-        return HStack(spacing: 3) {
+    private func verdictPill(verdict: WishPriceVerdict) -> some View {
+        HStack(spacing: 3) {
             Image(systemName: verdict.systemImage)
                 .font(.system(size: 9, weight: .bold))
             Text(verdict.label)
                 .font(.system(size: 10, weight: .semibold))
         }
         .foregroundStyle(Color.white)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(Capsule().fill(verdict.badgeColor.opacity(0.92)))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2.5)
+        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(verdict.badgeColor.opacity(0.92)))
     }
 
     private var favoriteButton: some View {
@@ -891,9 +799,9 @@ struct FoliaWishTileView: View {
         } label: {
             Image(systemName: item.isFavoriteTile ? "star.fill" : "star")
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(item.isFavoriteTile ? Color.yellow : Color.white.opacity(0.85))
+                .foregroundStyle(item.isFavoriteTile ? Color(red: 0.98, green: 0.80, blue: 0.18) : Color.white.opacity(0.85))
                 .frame(width: 28, height: 28)
-                .background(Circle().fill(Color.black.opacity(0.40)))
+                .background(Circle().fill(Color.black.opacity(0.45)))
         }
         .buttonStyle(.tactileControl)
         .accessibilityLabel(item.isFavoriteTile ? "移出收藏磁贴" : "加入收藏磁贴")
@@ -927,25 +835,30 @@ struct FoliaWishTileView: View {
                 Text(title)
                     .font(.system(size: 9, weight: .semibold))
             }
-            .foregroundStyle(highlight ? Color.white : AppTheme.textPrimary)
+            .foregroundStyle(highlight ? AppTheme.onAccent : AppTheme.textPrimary)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(highlight ? dominantTint : AppTheme.card.opacity(0.72))
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(highlight ? AppTheme.accentFill : AppTheme.card)
             )
         }
         .buttonStyle(.tactileControl)
     }
 
     private var historicalLowCaption: String? {
-        guard let low = item.effectiveHistoricalLow, low > 0 else {
-            return nil
-        }
-        if let diff = item.diffFromHistoricalLow, diff > 1 {
-            return "史低¥\(Int(low.rounded()))"
+        guard let low = effectiveHistoricalLow, low > 0 else { return nil }
+        if item.estimatedPrice > low * 1.005 {
+            return "史低¥\(formatPrice(low))"
         }
         return "已至史低"
+    }
+
+    private func formatPrice(_ value: Double) -> String {
+        if value.truncatingRemainder(dividingBy: 1) == 0 {
+            return String(Int(value.rounded()))
+        }
+        return String(format: "%.2f", value)
     }
 
     private func groupSymbol(for group: String) -> String {
@@ -1003,7 +916,6 @@ struct WishPriceSparklineView: View {
                     }
 
                     ZStack {
-                        // 历史低价虚线参考
                         if let low = historicalLow, low > 0 {
                             let lowY = h - CGFloat((low - minP) / range) * h + 3
                             Path { path in
@@ -1013,7 +925,6 @@ struct WishPriceSparklineView: View {
                             .stroke(AppTheme.positive.opacity(0.75), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                         }
 
-                        // 渐变面积
                         Path { path in
                             guard let first = coords.first, let last = coords.last else { return }
                             path.move(to: CGPoint(x: first.x, y: h + 3))
@@ -1026,13 +937,12 @@ struct WishPriceSparklineView: View {
                         }
                         .fill(
                             LinearGradient(
-                                colors: [tint.opacity(0.32), tint.opacity(0.02)],
+                                colors: [tint.opacity(0.28), tint.opacity(0.02)],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
                         )
 
-                        // 主折线
                         Path { path in
                             guard let first = coords.first else { return }
                             path.move(to: first)
@@ -1042,11 +952,10 @@ struct WishPriceSparklineView: View {
                         }
                         .stroke(tint, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
 
-                        // 端点圆点
                         if let last = coords.last {
                             Circle()
                                 .fill(Color.white)
-                                .frame(width: 7, height: 7)
+                                .frame(width: 6, height: 6)
                                 .overlay(Circle().stroke(tint, lineWidth: 2))
                                 .position(last)
                         }
@@ -1054,7 +963,7 @@ struct WishPriceSparklineView: View {
                 }
             } else {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(AppTheme.card.opacity(0.35))
+                    .fill(AppTheme.card)
                     .overlay(
                         Text("点「比价」或「刷新」积累走势")
                             .font(.system(size: 10))
@@ -1080,8 +989,8 @@ struct WishPriceSparklineView: View {
         }
         .padding(6)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(AppTheme.card.opacity(0.45))
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(AppTheme.card)
         )
     }
 }

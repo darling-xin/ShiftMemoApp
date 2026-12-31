@@ -112,7 +112,6 @@ struct WishBuyListView: View {
     @Query(sort: \WishBuyItem.createdAt, order: .reverse) private var items: [WishBuyItem]
 
     @State private var groupManager = WishBuyGroupManager.shared
-    @State private var tiltManager = FoliaMotionTiltManager()
 
     @State private var selectedGroup: String = "全部"
     @State private var showPurchased: Bool = false
@@ -176,17 +175,6 @@ struct WishBuyListView: View {
         items.filter(\.isPurchased).reduce(0) { $0 + $1.estimatedPrice }
     }
 
-    private var focusedAmbientColor: Color {
-        if let id = focusedTileID,
-           let matched = visibleItems.first(where: { $0.id == id }) {
-            return TileCoverImageStore.shared.tint(for: matched)
-        }
-        if let first = visibleItems.first {
-            return TileCoverImageStore.shared.tint(for: first)
-        }
-        return AppTheme.accent
-    }
-
     /// 按金额降序排列分组占比：仅最高分组使用单主色，其余采用中性色阶梯
     private var pendingGroupBreakdown: [(group: String, total: Double, color: Color)] {
         let steps: [Color] = [
@@ -216,14 +204,7 @@ struct WishBuyListView: View {
 
     var body: some View {
         ZStack {
-            AppTheme.bg.ignoresSafeArea()
-
-            // Folia ExploreLight：磁贴墙背后的柔和封面氛围光晕
-            if displayMode == .tiles && !visibleItems.isEmpty {
-                exploreAmbientHalo
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-            }
+            LiquidDeskBackgroundView()
 
             if displayMode == .tiles {
                 tileWallScrollView
@@ -251,26 +232,6 @@ struct WishBuyListView: View {
             }
             if focusedTileID == nil {
                 focusedTileID = visibleItems.first?.id
-            }
-            if displayMode == .tiles {
-                tiltManager.start(reduceMotion: reduceMotion)
-            }
-        }
-        .onDisappear {
-            tiltManager.stop()
-        }
-        .onChange(of: displayMode) { _, mode in
-            if mode == .tiles {
-                tiltManager.start(reduceMotion: reduceMotion)
-            } else {
-                tiltManager.stop()
-            }
-        }
-        .onChange(of: reduceMotion) { _, reduced in
-            if reduced {
-                tiltManager.stop()
-            } else if displayMode == .tiles {
-                tiltManager.start(reduceMotion: false)
             }
         }
         .toolbar {
@@ -369,26 +330,7 @@ struct WishBuyListView: View {
         }
     }
 
-    // MARK: - Folia 氛围光晕背景（ExploreLight）
-
-    private var exploreAmbientHalo: some View {
-        ZStack {
-            Circle()
-                .fill(focusedAmbientColor.opacity(0.24))
-                .frame(width: 340, height: 340)
-                .blur(radius: 88)
-                .offset(x: -70 + CGFloat(tiltManager.tiltX * 16), y: -110 + CGFloat(tiltManager.tiltY * 14))
-
-            Circle()
-                .fill(focusedAmbientColor.opacity(0.16))
-                .frame(width: 280, height: 280)
-                .blur(radius: 96)
-                .offset(x: 90 - CGFloat(tiltManager.tiltX * 12), y: 180 - CGFloat(tiltManager.tiltY * 10))
-        }
-        .animation(.easeInOut(duration: 0.7), value: focusedTileID)
-    }
-
-    // MARK: - 磁贴墙视图（Folia Interactive Tile Wall）
+    // MARK: - 磁贴墙视图（60fps 交互磁贴墙）
 
     private var tileWallScrollView: some View {
         ScrollView {
@@ -412,7 +354,6 @@ struct WishBuyListView: View {
                             FoliaWishTileView(
                                 item: item,
                                 cardStyle: cardStyle,
-                                tiltManager: tiltManager,
                                 isFocused: focusedTileID == item.id,
                                 isRefreshingPrice: refreshingItemIDs.contains(item.id),
                                 onFocus: {
@@ -444,10 +385,15 @@ struct WishBuyListView: View {
                                     deleteItem(item)
                                 }
                             )
+                            .scrollTransition(.interactive, axis: .vertical) { content, phase in
+                                content
+                                    .scaleEffect(reduceMotion || phase.isIdentity ? 1.0 : 0.96)
+                                    .opacity(reduceMotion || phase.isIdentity ? 1.0 : 0.88)
+                            }
                         }
                     }
 
-                    Text("轻点磁贴翻转查看历史走势 · 双击打开全网比价曲线 · 晃动手机感受 3D 视差反光")
+                    Text("轻点磁贴翻转查看历史走势 · 双击打开全网比价曲线")
                         .font(.caption2)
                         .foregroundStyle(AppTheme.textMuted)
                         .multilineTextAlignment(.center)
@@ -529,20 +475,11 @@ struct WishBuyListView: View {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 1.0, green: 0.36, blue: 0.14),
-                                    Color(red: 0.88, green: 0.15, blue: 0.16)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
+                        .fill(AppTheme.accentFill)
                         .frame(width: 40, height: 40)
                     Image(systemName: "link.badge.plus")
                         .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(AppTheme.onAccent)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -1532,14 +1469,17 @@ private struct AddWishBuySheet: View {
         sourceURL = draft.sourceURL
         canonicalURL = draft.canonicalURL
         productSKU = draft.sku
-        if !draft.coverImageURL.isEmpty && customCoverData == nil {
+        if !draft.coverImageURL.isEmpty {
             coverImageURL = draft.coverImageURL
         }
+        if let imgData = draft.coverImageData {
+            customCoverData = imgData
+        }
         if let price = draft.currentPrice, price > 0 {
-            priceText = String(format: "%.0f", price)
+            priceText = price.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f", price) : String(format: "%.2f", price)
         }
         if let low = draft.historicalLowPrice, low > 0 {
-            historicalLowText = String(format: "%.0f", low)
+            historicalLowText = low.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f", low) : String(format: "%.2f", low)
         }
         historicalLowNote = draft.historicalLowNote
         parsedHistory = draft.priceHistory

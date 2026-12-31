@@ -62,6 +62,8 @@ struct DressingAdvice: Equatable, Sendable {
     let summary: String
     let tags: [String]
     let iconName: String
+    let outfitAssetName: String
+    let needsUmbrella: Bool
 }
 
 // MARK: - WMO Weather Code Mapping
@@ -70,6 +72,7 @@ enum WMOWeatherDescriptor {
     struct Info {
         let title: String
         let symbol: String
+        let assetName: String
         let tint: Color
         let isRainy: Bool
         let isSnowy: Bool
@@ -78,27 +81,27 @@ enum WMOWeatherDescriptor {
     static func info(for code: Int) -> Info {
         switch code {
         case 0:
-            return Info(title: "晴朗", symbol: "sun.max.fill", tint: Color(red: 0.94, green: 0.58, blue: 0.08), isRainy: false, isSnowy: false)
+            return Info(title: "晴朗", symbol: "sun.max.fill", assetName: "weather_sun", tint: Color(red: 0.90, green: 0.56, blue: 0.08), isRainy: false, isSnowy: false)
         case 1, 2:
-            return Info(title: "多云间晴", symbol: "cloud.sun.fill", tint: Color(red: 0.90, green: 0.54, blue: 0.14), isRainy: false, isSnowy: false)
+            return Info(title: "多云间晴", symbol: "cloud.sun.fill", assetName: "weather_partly_cloudy", tint: Color(red: 0.86, green: 0.52, blue: 0.14), isRainy: false, isSnowy: false)
         case 3:
-            return Info(title: "阴天", symbol: "cloud.fill", tint: Color(red: 0.42, green: 0.50, blue: 0.60), isRainy: false, isSnowy: false)
+            return Info(title: "阴天", symbol: "cloud.fill", assetName: "weather_cloudy", tint: Color(red: 0.42, green: 0.49, blue: 0.58), isRainy: false, isSnowy: false)
         case 45, 48:
-            return Info(title: "有雾", symbol: "cloud.fog.fill", tint: Color(red: 0.48, green: 0.55, blue: 0.62), isRainy: false, isSnowy: false)
+            return Info(title: "有雾", symbol: "cloud.fog.fill", assetName: "weather_cloudy", tint: Color(red: 0.48, green: 0.54, blue: 0.60), isRainy: false, isSnowy: false)
         case 51, 53, 55, 56, 57:
-            return Info(title: "毛毛雨", symbol: "cloud.drizzle.fill", tint: Color(red: 0.05, green: 0.52, blue: 0.85), isRainy: true, isSnowy: false)
+            return Info(title: "毛毛雨", symbol: "cloud.drizzle.fill", assetName: "weather_rain", tint: Color(red: 0.12, green: 0.48, blue: 0.84), isRainy: true, isSnowy: false)
         case 61, 63, 65:
-            return Info(title: "降雨", symbol: "cloud.rain.fill", tint: Color(red: 0.03, green: 0.46, blue: 0.86), isRainy: true, isSnowy: false)
+            return Info(title: "降雨", symbol: "cloud.rain.fill", assetName: "weather_rain", tint: Color(red: 0.09, green: 0.43, blue: 0.82), isRainy: true, isSnowy: false)
         case 66, 67:
-            return Info(title: "冻雨/雨夹雪", symbol: "cloud.sleet.fill", tint: Color(red: 0.16, green: 0.55, blue: 0.86), isRainy: true, isSnowy: true)
+            return Info(title: "冻雨/雨夹雪", symbol: "cloud.sleet.fill", assetName: "weather_snow", tint: Color(red: 0.18, green: 0.52, blue: 0.84), isRainy: true, isSnowy: true)
         case 71, 73, 75, 77, 85, 86:
-            return Info(title: "降雪", symbol: "cloud.snow.fill", tint: Color(red: 0.22, green: 0.62, blue: 0.92), isRainy: false, isSnowy: true)
+            return Info(title: "降雪", symbol: "cloud.snow.fill", assetName: "weather_snow", tint: Color(red: 0.24, green: 0.58, blue: 0.88), isRainy: false, isSnowy: true)
         case 80, 81, 82:
-            return Info(title: "阵雨", symbol: "cloud.heavyrain.fill", tint: Color(red: 0.02, green: 0.42, blue: 0.84), isRainy: true, isSnowy: false)
+            return Info(title: "阵雨", symbol: "cloud.heavyrain.fill", assetName: "weather_rain", tint: Color(red: 0.08, green: 0.40, blue: 0.80), isRainy: true, isSnowy: false)
         case 95, 96, 99:
-            return Info(title: "雷阵雨", symbol: "cloud.bolt.rain.fill", tint: Color(red: 0.36, green: 0.31, blue: 0.88), isRainy: true, isSnowy: false)
+            return Info(title: "雷阵雨", symbol: "cloud.bolt.rain.fill", assetName: "weather_storm", tint: Color(red: 0.34, green: 0.31, blue: 0.78), isRainy: true, isSnowy: false)
         default:
-            return Info(title: "多云", symbol: "cloud.fill", tint: Color(red: 0.42, green: 0.50, blue: 0.60), isRainy: false, isSnowy: false)
+            return Info(title: "多云", symbol: "cloud.fill", assetName: "weather_cloudy", tint: Color(red: 0.42, green: 0.49, blue: 0.58), isRainy: false, isSnowy: false)
         }
     }
 }
@@ -114,37 +117,42 @@ enum DressingAdvisor {
         let headline: String
         let baseLayer: String
         let iconName: String
+        let outfitAssetName: String
 
         switch refTemp {
         case ..<0:
             headline = "厚羽绒服 + 保暖内搭"
             baseLayer = "体感严寒（最低体感 \(Int(report.apparentMin.rounded()))°），建议加绒打底衫配厚羽绒服或长款大衣，注意护颈与手部防寒。"
             iconName = "snowflake"
+            outfitAssetName = "outfit_puffer"
         case 0..<8:
             headline = "防风羽绒 / 毛呢大衣 + 针织衫"
             baseLayer = "天气较冷（体感 \(Int(report.apparentMin.rounded()))°～\(Int(report.apparentMax.rounded()))°），建议打底叠穿毛衣与厚外套，早晚通勤注意防风。"
             iconName = "tshirt.fill"
-        case 8..<14:
+            outfitAssetName = "outfit_puffer"
+        case 8..<15:
             headline = "风衣 / 夹克 + 长袖内搭"
             baseLayer = "微凉舒爽（\(Int(report.tempMin.rounded()))°～\(Int(report.tempMax.rounded()))°），长袖卫衣或衬衫配风衣/轻薄夹克最稳妥。"
             iconName = "tshirt.fill"
-        case 14..<20:
-            headline = "薄外套 / 针织开衫 + 长袖"
-            baseLayer = "温度温和（\(Int(report.tempMin.rounded()))°～\(Int(report.tempMax.rounded()))°），单穿长袖或短袖叠穿薄开衫即可，室内外温差好调节。"
+            outfitAssetName = "outfit_jacket"
+        case 15..<23:
+            headline = "针织卫衣 / 薄外套叠穿"
+            baseLayer = "温度温和（\(Int(report.tempMin.rounded()))°～\(Int(report.tempMax.rounded()))°），单穿卫衣或短袖叠穿薄开衫即可，室内外温差好调节。"
             iconName = "tshirt.fill"
-        case 20..<25:
-            headline = "长袖衬衫 / 短袖配轻薄外搭"
-            baseLayer = "温暖舒适（最高体感 \(Int(report.apparentMax.rounded()))°），透气长袖或短袖配防晒/空调薄外套很合适。"
-            iconName = "tshirt.fill"
-        case 25..<30:
+            outfitAssetName = "outfit_hoodie"
+        case 23..<30:
             headline = "透气短袖 + 轻薄长裤/短装"
             baseLayer = "白天气温偏高（\(Int(report.tempMax.rounded()))°），建议穿棉麻或速干短袖，进出冷气房可随身备一件薄开衫。"
             iconName = "sun.max.fill"
+            outfitAssetName = "outfit_tee"
         default:
             headline = "清凉夏装 + 遮阳防晒"
             baseLayer = "天气炎热（最高体感 \(Int(report.apparentMax.rounded()))°），优先穿透气短袖短裤并注意补水防晒。"
             iconName = "sun.max.fill"
+            outfitAssetName = "outfit_tee"
         }
+
+        let needsUmbrella = descriptor.isRainy || descriptor.isSnowy || report.precipitationProbabilityMax >= 45
 
         var tags: [String] = []
         if descriptor.isSnowy {
@@ -184,7 +192,9 @@ enum DressingAdvisor {
             headline: headline,
             summary: "\(baseLayer) \(shiftTip)",
             tags: tags,
-            iconName: iconName
+            iconName: iconName,
+            outfitAssetName: outfitAssetName,
+            needsUmbrella: needsUmbrella
         )
     }
 }

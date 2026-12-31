@@ -1,51 +1,45 @@
 import SwiftUI
 import SwiftData
 
-/// 订阅统计（方形卡片 + 到期提醒）与生日/自定义图标倒计时视图
+/// 订阅与倒数视图（严格采用 Option A：纯缝线皮革卡包 + 拉丝金属卡抽拉续费 + 机械翻页钟倒计时）
 struct SubscriptionAndCountdownView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @Query(sort: \SubscriptionItem.nextBillingDate) private var subscriptions: [SubscriptionItem]
     @Query(sort: \CountdownEvent.targetDate) private var countdowns: [CountdownEvent]
+    @Query(sort: \ShiftEntry.date) private var allEntries: [ShiftEntry]
+
+    @AppStorage("myStaffName") private var myStaffName: String = "林默"
+    @AppStorage("myStaffCategory") private var myCategoryRaw: String = StaffCategory.thirdParty.rawValue
 
     @State private var showingAddSubscription = false
     @State private var showingAddCountdown = false
-    @State private var selectedSubscription: SubscriptionItem?
+    @State private var extractedSubscriptionID: UUID? = nil
     @State private var editingSubscription: SubscriptionItem?
     @State private var editingCountdown: CountdownEvent?
     @State private var renewFeedbackTrigger: Int = 0
+    @State private var cardTapTrigger: Int = 0
 
     private let twoColumnGrid = [
         GridItem(.flexible(), spacing: 12),
         GridItem(.flexible(), spacing: 12)
     ]
 
-    private var monthlyTotal: Double {
-        subscriptions.reduce(0) { $0 + $1.monthlyCost }
-    }
-
-    private var yearlyTotal: Double {
-        subscriptions.reduce(0) { $0 + $1.yearlyCost }
-    }
-
-    private var expiringSoonCount: Int {
-        subscriptions.filter(\.isExpiringSoon).count
-    }
-
-    private var sortedCountdowns: [CountdownEvent] {
-        countdowns.sorted { $0.daysRemaining < $1.daysRemaining }
-    }
+    private var monthlyTotal: Double { subscriptions.reduce(0) { $0 + $1.monthlyCost } }
+    private var yearlyTotal: Double { subscriptions.reduce(0) { $0 + $1.yearlyCost } }
+    private var expiringSoonCount: Int { subscriptions.filter { $0.daysUntilRenewal <= 7 }.count }
+    private var sortedCountdowns: [CountdownEvent] { countdowns.sorted { $0.daysRemaining < $1.daysRemaining } }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
+                LazyVStack(alignment: .leading, spacing: 22) {
                     subscriptionSummaryCard
 
-                    // 订阅方形卡片区
                     sectionHeader(
-                        title: "我的订阅",
-                        subtitle: expiringSoonCount > 0 ? "\(expiringSoonCount) 项即将到期" : "全部正常",
+                        title: "缝线皮革卡包",
+                        subtitle: expiringSoonCount > 0 ? "\(expiringSoonCount) 张即将到期已自动探头" : "轻点任意金属卡抽出续费",
                         actionTitle: "新增订阅"
                     ) {
                         showingAddSubscription = true
@@ -54,21 +48,11 @@ struct SubscriptionAndCountdownView: View {
                     if subscriptions.isEmpty {
                         emptyTile(text: "暂无订阅项目，点击右上角添加")
                     } else {
-                        LazyVGrid(columns: twoColumnGrid, spacing: 12) {
-                            ForEach(subscriptions) { sub in
-                                Button {
-                                    selectedSubscription = sub
-                                } label: {
-                                    subscriptionSquareCard(sub)
-                                }
-                                .buttonStyle(.tactileCard)
-                            }
-                        }
+                        leatherSubscriptionWallet
                     }
 
-                    // 生日 & 自定义倒计时方形卡片区
                     sectionHeader(
-                        title: "生日与重要倒计时",
+                        title: "翻页钟倒计时",
                         subtitle: "生日每年自动循环",
                         actionTitle: "新增倒计时"
                     ) {
@@ -83,18 +67,17 @@ struct SubscriptionAndCountdownView: View {
                                 Button {
                                     editingCountdown = event
                                 } label: {
-                                    countdownSquareCard(event)
+                                    splitFlapCountdownCard(event)
                                 }
                                 .buttonStyle(.tactileCard)
                                 .contextMenu {
-                                    Button {
-                                        editingCountdown = event
-                                    } label: {
+                                    Button { editingCountdown = event } label: {
                                         Label("编辑倒计时", systemImage: "pencil")
                                     }
                                     Button(role: .destructive) {
                                         ReminderScheduler.cancelCountdown(id: event.id)
                                         modelContext.delete(event)
+                                        syncWidgetSnapshot()
                                     } label: {
                                         Label("删除倒计时", systemImage: "trash")
                                     }
@@ -106,13 +89,14 @@ struct SubscriptionAndCountdownView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
-            .background(AppTheme.bg)
+            .background(LiquidDeskBackgroundView())
             .navigationTitle("订阅与倒数")
             .task {
-                // 首次进入请求通知权限，并按最新日期重排所有提醒（生日每年自动滚动）
                 await ReminderScheduler.requestAuthorization()
                 ReminderScheduler.rescheduleAll(subscriptions: subscriptions, countdowns: countdowns)
+                syncWidgetSnapshot()
             }
+            .onChange(of: countdowns.count) { _, _ in syncWidgetSnapshot() }
             .sheet(isPresented: $showingAddSubscription) {
                 AddSubscriptionSheet()
             }
@@ -125,85 +109,307 @@ struct SubscriptionAndCountdownView: View {
             .sheet(item: $editingCountdown) { event in
                 AddCountdownSheet(editingEvent: event)
             }
-            .confirmationDialog(
-                selectedSubscription?.name ?? "订阅操作",
-                isPresented: Binding(
-                    get: { selectedSubscription != nil },
-                    set: { if !$0 { selectedSubscription = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let sub = selectedSubscription {
-                    Button("已续费（顺延下一周期）") {
-                        withAnimation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion)) {
-                            sub.advanceToNextCycle()
-                        }
-                        ReminderScheduler.schedule(sub)
-                        renewFeedbackTrigger += 1
-                        selectedSubscription = nil
-                    }
-                    Button("编辑订阅") {
-                        editingSubscription = sub
-                        selectedSubscription = nil
-                    }
-                    Button(sub.remindEnabled ? "关闭到期提醒" : "开启到期提醒") {
-                        sub.remindEnabled.toggle()
-                        ReminderScheduler.schedule(sub)
-                        selectedSubscription = nil
-                    }
-                    Button("删除订阅", role: .destructive) {
-                        ReminderScheduler.cancelSubscription(id: sub.id)
-                        modelContext.delete(sub)
-                        selectedSubscription = nil
-                    }
-                    Button("取消", role: .cancel) {
-                        selectedSubscription = nil
-                    }
-                }
-            } message: {
-                if let sub = selectedSubscription {
-                    Text("¥\(Int(sub.price.rounded())) / \(sub.cycle.rawValue) · 下次扣费 \(sub.nextBillingDate.formatted(date: .abbreviated, time: .omitted))")
-                }
-            }
             .sensoryFeedback(.success, trigger: renewFeedbackTrigger)
+            .sensoryFeedback(.impact(weight: .light), trigger: cardTapTrigger)
         }
     }
 
-    // MARK: - Subviews
+    // MARK: - Option A：纯缝线皮革卡包与抽拉式拉丝金属订阅卡
+
+    private var leatherSubscriptionWallet: some View {
+        let cardSpacing: CGFloat = 54
+        let cardHeight: CGFloat = 104
+        let topPadding: CGFloat = extractedSubscriptionID != nil ? 44 : 22
+        let deckHeight = max(cardHeight + 24, CGFloat(max(subscriptions.count - 1, 0)) * cardSpacing + cardHeight + topPadding)
+        let pocketHeight: CGFloat = 112
+
+        return VStack(spacing: 12) {
+            ZStack(alignment: .bottom) {
+                // 卡包内衬背板
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: colorScheme == .dark
+                                ? [Color(red: 0.14, green: 0.11, blue: 0.09), Color(red: 0.09, green: 0.07, blue: 0.06)]
+                                : [Color(red: 0.56, green: 0.39, blue: 0.25), Color(red: 0.44, green: 0.29, blue: 0.18)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(height: deckHeight + 34)
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.40 : 0.16), radius: 12, x: 0, y: 6)
+
+                // 堆叠拉丝金属卡组
+                ZStack(alignment: .top) {
+                    ForEach(Array(subscriptions.enumerated()), id: \.element.id) { idx, sub in
+                        let isExtracted = extractedSubscriptionID == sub.id
+                        let isPeeking = sub.daysUntilRenewal <= 7
+                        let baseOffsetY = CGFloat(idx) * cardSpacing
+                        let extraLift: CGFloat = isExtracted ? -34 : (isPeeking ? -16 : 0)
+
+                        metalSubscriptionCard(sub, isExtracted: isExtracted, isPeeking: isPeeking)
+                            .frame(height: cardHeight)
+                            .padding(.horizontal, 14)
+                            .offset(y: max(-10, baseOffsetY + topPadding + extraLift))
+                            .scaleEffect(isExtracted ? 1.02 : 1.0)
+                            .zIndex(isExtracted ? 50 : Double(idx))
+                            .onTapGesture {
+                                cardTapTrigger += 1
+                                withAnimation(AppMotion.responsive(.snappy(duration: 0.36, extraBounce: 0.06), reduceMotion: reduceMotion)) {
+                                    extractedSubscriptionID = isExtracted ? nil : sub.id
+                                }
+                            }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: deckHeight + 24, alignment: .top)
+
+                // 前袋缝线皮革口袋（覆盖最下缘形成真实插入感）
+                VStack {
+                    Spacer()
+                    ZStack(alignment: .bottom) {
+                        StitchedLeatherSurface(cornerRadius: 22, notchWidth: 96, notchDepth: 18)
+                            .frame(height: pocketHeight)
+
+                        HStack {
+                            Text("KYLE WALLET")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(AppTheme.leatherStitch)
+                            Spacer()
+                            Text("共 \(subscriptions.count) 张订阅卡")
+                                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                                .foregroundStyle(AppTheme.leatherStitch)
+                        }
+                        .padding(.horizontal, 22)
+                        .padding(.bottom, 16)
+                    }
+                }
+                .frame(height: deckHeight + 34)
+                .allowsHitTesting(false)
+            }
+
+            // 选中卡片抽出后显示的操作托盘
+            if let extractedID = extractedSubscriptionID,
+               let activeSub = subscriptions.first(where: { $0.id == extractedID }) {
+                extractedActionTray(for: activeSub)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+    }
+
+    private func metalSubscriptionCard(_ sub: SubscriptionItem, isExtracted: Bool, isPeeking: Bool) -> some View {
+        let days = sub.daysUntilRenewal
+        let isUrgent = days <= 1
+        let ledColor: Color = days < 0 || isUrgent ? AppTheme.danger : (isPeeking ? AppTheme.warning : AppTheme.positive)
+
+        return HStack(spacing: 12) {
+            // 左侧品牌色金属竖条
+            Capsule()
+                .fill(sub.palette.color)
+                .frame(width: 4)
+                .padding(.vertical, 6)
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(sub.palette.color.opacity(0.16))
+                    .frame(width: 34, height: 34)
+                Image(systemName: sub.iconName)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(sub.palette.color)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(sub.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AppTheme.textPrimary)
+                        .lineLimit(1)
+
+                    // 临期/状态 LED 指示灯
+                    Circle()
+                        .fill(ledColor)
+                        .frame(width: 7, height: 7)
+                }
+
+                Text("下次扣费 \(sub.nextBillingDate.formatted(.dateTime.month().day())) · \(sub.cycle.rawValue)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+
+            Spacer(minLength: 6)
+
+            VStack(alignment: .trailing, spacing: 4) {
+                Text("¥\(Int(sub.price.rounded()))")
+                    .font(.headline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(AppTheme.textPrimary)
+                Text(days < 0 ? "超期 \(-days) 天" : (days == 0 ? "今日到期" : "剩 \(days) 天"))
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(isPeeking ? ledColor : AppTheme.textSecondary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(
+            BrushedMetalCardSurface(
+                cornerRadius: 14,
+                tintOverlay: isExtracted ? AppTheme.accent : (isPeeking ? ledColor : nil)
+            )
+        )
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14),
+            radius: isExtracted ? 10 : 5,
+            x: 0,
+            y: isExtracted ? 5 : 2
+        )
+    }
+
+    private func extractedActionTray(for sub: SubscriptionItem) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("\(sub.name) · \(sub.note.isEmpty ? "已抽出" : sub.note)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AppTheme.textPrimary)
+                    .lineLimit(1)
+                Spacer()
+                Button("收起") {
+                    withAnimation(AppMotion.responsive(AppMotion.selection, reduceMotion: reduceMotion)) {
+                        extractedSubscriptionID = nil
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(AppTheme.textMuted)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion)) {
+                        sub.advanceToNextCycle()
+                        extractedSubscriptionID = nil
+                    }
+                    ReminderScheduler.schedule(sub)
+                    renewFeedbackTrigger += 1
+                } label: {
+                    Label("已续费顺延", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .liquidGlassProminentAction()
+
+                Button {
+                    editingSubscription = sub
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AppTheme.textPrimary)
+                        .frame(width: 38, height: 34)
+                        .background(RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous).fill(AppTheme.raised))
+                }
+                .buttonStyle(.tactileControl)
+
+                Button {
+                    sub.remindEnabled.toggle()
+                    ReminderScheduler.schedule(sub)
+                } label: {
+                    Image(systemName: sub.remindEnabled ? "bell.fill" : "bell.slash")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(sub.remindEnabled ? AppTheme.accent : AppTheme.textMuted)
+                        .frame(width: 38, height: 34)
+                        .background(RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous).fill(AppTheme.raised))
+                }
+                .buttonStyle(.tactileControl)
+
+                Button(role: .destructive) {
+                    ReminderScheduler.cancelSubscription(id: sub.id)
+                    extractedSubscriptionID = nil
+                    modelContext.delete(sub)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AppTheme.danger)
+                        .frame(width: 38, height: 34)
+                        .background(RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous).fill(AppTheme.raised))
+                }
+                .buttonStyle(.tactileControl)
+            }
+        }
+        .padding(14)
+        .tactilePaperCard(cornerRadius: AppTheme.cardRadius)
+    }
+
+    // MARK: - 机械翻页钟 3D 倒计时卡片
+
+    private func splitFlapCountdownCard(_ event: CountdownEvent) -> some View {
+        let days = event.daysRemaining
+        let isNear = days <= 3
+        let digits: [String] = days == 0
+            ? ["今", "天"]
+            : String(max(0, min(999, days))).map { String($0) }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(event.palette.color.opacity(0.14))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: event.iconName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(event.palette.color)
+                }
+                Spacer()
+                Text(event.category == .birthday ? event.relation.rawValue : "自定义")
+                    .font(.caption2)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+
+            HStack(alignment: .lastTextBaseline, spacing: 4) {
+                ForEach(Array(digits.enumerated()), id: \.offset) { _, ch in
+                    SplitFlapDigitView(
+                        character: ch,
+                        accentColor: isNear ? Color(red: 0.99, green: 0.72, blue: 0.32) : nil,
+                        width: digits.count >= 3 ? 28 : 34,
+                        height: 46
+                    )
+                }
+                if days > 0 {
+                    Text("天")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(AppTheme.textSecondary)
+                        .padding(.leading, 2)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(event.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AppTheme.textPrimary)
+                    .lineLimit(1)
+                Text(event.nextOccurrenceDate, format: .dateTime.year().month().day())
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .tactilePaperCard(cornerRadius: AppTheme.cardRadius)
+    }
+
+    // MARK: - Subviews & Helpers
 
     private var subscriptionSummaryCard: some View {
         HStack(spacing: 0) {
-            summaryMetric(
-                title: "月均折合",
-                value: "¥\(Int(monthlyTotal.rounded()))",
-                accent: AppTheme.textPrimary
-            )
-            Divider()
-                .overlay(AppTheme.hairline)
-                .frame(height: 32)
-            summaryMetric(
-                title: "年度预计",
-                value: "¥\(Int(yearlyTotal.rounded()))",
-                accent: AppTheme.textPrimary
-            )
-            Divider()
-                .overlay(AppTheme.hairline)
-                .frame(height: 32)
-            summaryMetric(
-                title: "即将到期",
-                value: "\(expiringSoonCount) 项",
-                accent: expiringSoonCount > 0 ? AppTheme.warning : AppTheme.textSecondary
-            )
+            summaryMetric(title: "月均折合", value: "¥\(Int(monthlyTotal.rounded()))", accent: AppTheme.textPrimary)
+            Divider().overlay(AppTheme.hairline).frame(height: 32)
+            summaryMetric(title: "年度预计", value: "¥\(Int(yearlyTotal.rounded()))", accent: AppTheme.textPrimary)
+            Divider().overlay(AppTheme.hairline).frame(height: 32)
+            summaryMetric(title: "即将到期", value: "\(expiringSoonCount) 项", accent: expiringSoonCount > 0 ? AppTheme.warning : AppTheme.textSecondary)
         }
         .padding(.vertical, 16)
-        .solidCardSurface(cornerRadius: AppTheme.cardRadius)
+        .tactilePaperCard(cornerRadius: AppTheme.cardRadius)
     }
 
     private func summaryMetric(title: String, value: String, accent: Color) -> some View {
         VStack(spacing: 4) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(AppTheme.textMuted)
+            Text(title).font(.caption).foregroundStyle(AppTheme.textMuted)
             Text(value)
                 .font(.headline.weight(.semibold).monospacedDigit())
                 .foregroundStyle(accent)
@@ -215,12 +421,8 @@ struct SubscriptionAndCountdownView: View {
     private func sectionHeader(title: String, subtitle: String, actionTitle: String, action: @escaping () -> Void) -> some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(AppTheme.textPrimary)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(AppTheme.textMuted)
+                Text(title).font(.title3.weight(.semibold)).foregroundStyle(AppTheme.textPrimary)
+                Text(subtitle).font(.caption).foregroundStyle(AppTheme.textMuted)
             }
             Spacer()
             Button(action: action) {
@@ -235,140 +437,23 @@ struct SubscriptionAndCountdownView: View {
         }
     }
 
-    /// 方形订阅卡片（内容层使用 Ink 实心表面，仅临期/超期项点亮语义边框与角标）
-    private func subscriptionSquareCard(_ sub: SubscriptionItem) -> some View {
-        let days = sub.daysUntilRenewal
-        let urgent = sub.remindEnabled && sub.isExpiringSoon
-        let highlightAlert = urgent || days < 0
-        let alertColor: Color = (days < 0 || days <= 1) ? AppTheme.danger : AppTheme.warning
-
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(sub.palette.color.opacity(0.14))
-                        .frame(width: 32, height: 32)
-                    Image(systemName: sub.iconName)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(sub.palette.color)
-                }
-                Spacer()
-                Text(days < 0 ? "超期 \(-days) 天" : (days == 0 ? "今日到期" : "剩 \(days) 天"))
-                    .font(.caption2.weight(.medium).monospacedDigit())
-                    .foregroundStyle(highlightAlert ? AppTheme.onSemanticFill : AppTheme.textMuted)
-                    .contentTransition(.numericText())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: AppTheme.tagRadius, style: .continuous)
-                            .fill(highlightAlert ? alertColor : AppTheme.raised)
-                    )
-            }
-
-            Spacer(minLength: 8)
-
-            Text(sub.name)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(AppTheme.textPrimary)
-                .lineLimit(1)
-
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text("¥\(Int(sub.price.rounded()))")
-                    .font(.title3.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(AppTheme.textPrimary)
-                Text("/ \(sub.cycle.rawValue)")
-                    .font(.caption)
-                    .foregroundStyle(AppTheme.textMuted)
-            }
-            .padding(.top, 4)
-
-            HStack(spacing: 4) {
-                if sub.remindEnabled {
-                    Image(systemName: "bell")
-                        .font(.caption2)
-                        .foregroundStyle(highlightAlert ? alertColor : AppTheme.textMuted)
-                }
-                Text(sub.nextBillingDate, format: .dateTime.month().day())
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(AppTheme.textMuted)
-                Text("扣费")
-                    .font(.caption2)
-                    .foregroundStyle(AppTheme.textMuted)
-            }
-            .padding(.top, 4)
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .aspectRatio(1, contentMode: .fit)
-        .solidCardSurface(
-            cornerRadius: AppTheme.cardRadius,
-            highlightedBorder: highlightAlert ? alertColor.opacity(0.55) : nil
-        )
-    }
-
-    /// 方形倒计时卡片（支持生日 & 自定义图标）
-    private func countdownSquareCard(_ event: CountdownEvent) -> some View {
-        let days = event.daysRemaining
-        let isNear = days <= 3
-
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(event.palette.color.opacity(0.14))
-                        .frame(width: 32, height: 32)
-                    Image(systemName: event.iconName)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(event.palette.color)
-                }
-                Spacer()
-                Text(event.category == .birthday ? event.relation.rawValue : "自定义")
-                    .font(.caption2)
-                    .foregroundStyle(AppTheme.textMuted)
-            }
-
-            Spacer(minLength: 8)
-
-            Text(event.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(AppTheme.textPrimary)
-                .lineLimit(1)
-
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                if days == 0 {
-                    Text("今天")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(AppTheme.accent)
-                } else {
-                    Text("\(days)")
-                        .font(.title2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(isNear ? AppTheme.accent : AppTheme.textPrimary)
-                        .contentTransition(.numericText())
-                    Text("天")
-                        .font(.caption)
-                        .foregroundStyle(AppTheme.textMuted)
-                }
-            }
-            .padding(.top, 4)
-
-            Text(event.nextOccurrenceDate, format: .dateTime.year().month().day())
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(AppTheme.textMuted)
-                .padding(.top, 4)
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .aspectRatio(1, contentMode: .fit)
-        .solidCardSurface(cornerRadius: AppTheme.cardRadius)
-    }
-
     private func emptyTile(text: String) -> some View {
         Text(text)
             .font(.subheadline)
             .foregroundStyle(AppTheme.textMuted)
             .frame(maxWidth: .infinity)
             .padding(24)
-            .solidCardSurface(cornerRadius: AppTheme.cardRadius)
+            .tactilePaperCard(cornerRadius: AppTheme.cardRadius)
+    }
+
+    private func syncWidgetSnapshot() {
+        WidgetSnapshotStore.updateFromAppData(
+            allEntries: allEntries,
+            myName: myStaffName,
+            myCategory: StaffCategory.resolve(myCategoryRaw),
+            weatherReport: WeatherManager.shared.report,
+            countdowns: countdowns
+        )
     }
 }
 
@@ -412,12 +497,9 @@ private struct AddSubscriptionSheet: View {
             Form {
                 Section("订阅信息") {
                     TextField("名称（如：iCloud / Netflix / 京东Plus）", text: $name)
-                    TextField("金额（元）", text: $priceText)
-                        .keyboardType(.decimalPad)
+                    TextField("金额（元）", text: $priceText).keyboardType(.decimalPad)
                     Picker("扣费周期", selection: $cycle) {
-                        ForEach(BillingCycle.allCases) { c in
-                            Text(c.rawValue).tag(c)
-                        }
+                        ForEach(BillingCycle.allCases) { c in Text(c.rawValue).tag(c) }
                     }
                     .pickerStyle(.segmented)
                     DatePicker("下次扣费 / 到期日", selection: $nextBillingDate, displayedComponents: .date)
@@ -434,16 +516,11 @@ private struct AddSubscriptionSheet: View {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 12) {
                         ForEach(subIcons, id: \.self) { icon in
                             let selected = iconName == icon
-                            Button {
-                                iconName = icon
-                            } label: {
+                            Button { iconName = icon } label: {
                                 Image(systemName: icon)
                                     .font(.body)
                                     .frame(width: 44, height: 44)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                                            .fill(selected ? AppTheme.accentFill : AppTheme.raised)
-                                    )
+                                    .background(RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous).fill(selected ? AppTheme.accentFill : AppTheme.raised))
                                     .foregroundStyle(selected ? AppTheme.onAccent : AppTheme.textPrimary)
                             }
                             .buttonStyle(.tactileControl)
@@ -455,20 +532,13 @@ private struct AddSubscriptionSheet: View {
                         HStack(spacing: 10) {
                             ForEach(AccentPalette.allCases) { p in
                                 let picked = palette == p
-                                Button {
-                                    palette = p
-                                } label: {
+                                Button { palette = p } label: {
                                     Circle()
                                         .fill(p.color)
                                         .frame(width: 24, height: 24)
-                                        .overlay(
-                                            Circle()
-                                                .strokeBorder(AppTheme.textPrimary, lineWidth: picked ? 2.5 : 0)
-                                                .padding(-3)
-                                        )
+                                        .overlay(Circle().strokeBorder(AppTheme.textPrimary, lineWidth: picked ? 2.5 : 0).padding(-3))
                                 }
                                 .buttonStyle(.tactileControl)
-                                .accessibilityLabel(p.label)
                             }
                         }
                         .padding(.vertical, 6)
@@ -478,9 +548,7 @@ private struct AddSubscriptionSheet: View {
             .navigationTitle(editingItem == nil ? "新增订阅" : "编辑订阅")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -497,14 +565,9 @@ private struct AddSubscriptionSheet: View {
                             ReminderScheduler.schedule(editingItem)
                         } else {
                             let sub = SubscriptionItem(
-                                name: trimmedName,
-                                price: price,
-                                cycle: cycle,
-                                nextBillingDate: nextBillingDate,
-                                remindDaysBefore: remindDaysBefore,
-                                remindEnabled: remindEnabled,
-                                iconName: iconName,
-                                palette: palette
+                                name: trimmedName, price: price, cycle: cycle,
+                                nextBillingDate: nextBillingDate, remindDaysBefore: remindDaysBefore,
+                                remindEnabled: remindEnabled, iconName: iconName, palette: palette
                             )
                             modelContext.insert(sub)
                             ReminderScheduler.schedule(sub)
@@ -531,7 +594,6 @@ private struct AddCountdownSheet: View {
     @State private var repeatYearly: Bool
     @State private var iconName: String
     @State private var palette: AccentPalette
-    /// 用户手动点选过图标后，不再根据名称自动覆盖
     @State private var userPickedIcon: Bool
 
     init(editingEvent: CountdownEvent? = nil) {
@@ -551,9 +613,7 @@ private struct AddCountdownSheet: View {
             Form {
                 Section("倒计时类型") {
                     Picker("分类", selection: $category) {
-                        ForEach(CountdownCategory.allCases) { c in
-                            Text(c.rawValue).tag(c)
-                        }
+                        ForEach(CountdownCategory.allCases) { c in Text(c.rawValue).tag(c) }
                     }
                     .pickerStyle(.segmented)
                     .onChange(of: category) { _, newVal in
@@ -562,9 +622,7 @@ private struct AddCountdownSheet: View {
                             iconName = "birthday.cake.fill"
                         } else {
                             repeatYearly = false
-                            if !userPickedIcon {
-                                iconName = "star.fill"
-                            }
+                            if !userPickedIcon { iconName = "star.fill" }
                         }
                     }
 
@@ -580,12 +638,9 @@ private struct AddCountdownSheet: View {
 
                     if category == .birthday {
                         Picker("关系", selection: $relation) {
-                            ForEach(BirthdayRelation.allCases) { r in
-                                Text(r.rawValue).tag(r)
-                            }
+                            ForEach(BirthdayRelation.allCases) { r in Text(r.rawValue).tag(r) }
                         }
                     }
-
                     DatePicker("目标日期", selection: $targetDate, displayedComponents: .date)
                     Toggle("每年自动循环", isOn: $repeatYearly)
                 }
@@ -601,10 +656,7 @@ private struct AddCountdownSheet: View {
                                 Image(systemName: icon)
                                     .font(.body)
                                     .frame(width: 40, height: 40)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                                            .fill(selected ? AppTheme.accentFill : AppTheme.raised)
-                                    )
+                                    .background(RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous).fill(selected ? AppTheme.accentFill : AppTheme.raised))
                                     .foregroundStyle(selected ? AppTheme.onAccent : AppTheme.textPrimary)
                             }
                             .buttonStyle(.tactileControl)
@@ -616,28 +668,19 @@ private struct AddCountdownSheet: View {
                         HStack(spacing: 10) {
                             ForEach(AccentPalette.allCases) { p in
                                 let picked = palette == p
-                                Button {
-                                    palette = p
-                                } label: {
+                                Button { palette = p } label: {
                                     Circle()
                                         .fill(p.color)
                                         .frame(width: 24, height: 24)
-                                        .overlay(
-                                            Circle()
-                                                .strokeBorder(AppTheme.textPrimary, lineWidth: picked ? 2.5 : 0)
-                                                .padding(-3)
-                                        )
+                                        .overlay(Circle().strokeBorder(AppTheme.textPrimary, lineWidth: picked ? 2.5 : 0).padding(-3))
                                 }
                                 .buttonStyle(.tactileControl)
-                                .accessibilityLabel(p.label)
                             }
                         }
                         .padding(.vertical, 6)
                     }
                 } header: {
                     Text("选择专属图标与配色")
-                } footer: {
-                    Text("输入名称时会自动匹配图标（如“发薪日”→钞票、“演唱会”→麦克风），也可手动点选。")
                 }
 
                 if let editingEvent {
@@ -654,9 +697,7 @@ private struct AddCountdownSheet: View {
             .navigationTitle(editingEvent == nil ? "新增倒计时" : "编辑倒计时")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -671,13 +712,9 @@ private struct AddCountdownSheet: View {
                             ReminderScheduler.schedule(editingEvent)
                         } else {
                             let event = CountdownEvent(
-                                title: trimmedTitle,
-                                category: category,
-                                relation: relation,
-                                targetDate: targetDate,
-                                repeatYearly: repeatYearly,
-                                iconName: iconName,
-                                palette: palette
+                                title: trimmedTitle, category: category, relation: relation,
+                                targetDate: targetDate, repeatYearly: repeatYearly,
+                                iconName: iconName, palette: palette
                             )
                             modelContext.insert(event)
                             ReminderScheduler.schedule(event)

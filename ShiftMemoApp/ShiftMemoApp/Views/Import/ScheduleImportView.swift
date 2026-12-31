@@ -1,11 +1,12 @@
 import SwiftUI
 import SwiftData
 import PhotosUI
+import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #endif
 
-/// 每周三张排班表导入中心（图片 OCR + 表格文本粘贴）与个人身份配置
+/// 每周三张排班表导入中心（OCR + 剪贴板图片/文本 + 黄点异常自检）与系统设置（睡前通知 / JSON 备份恢复 / DeepSeek API / 日历同步）
 struct ScheduleImportView: View {
     var isModal: Bool = false
 
@@ -13,6 +14,7 @@ struct ScheduleImportView: View {
     @Environment(\.modelContext) private var modelContext
     @Query private var allEntries: [ShiftEntry]
     @Query(sort: \WeeklyImportBatch.importedAt, order: .reverse) private var batches: [WeeklyImportBatch]
+    @Query(sort: \CountdownEvent.targetDate) private var countdowns: [CountdownEvent]
 
     @AppStorage("myStaffName") private var myStaffName: String = "林默"
     @AppStorage("myStaffCategory") private var myCategoryRaw: String = StaffCategory.thirdParty.rawValue
@@ -37,7 +39,31 @@ struct ScheduleImportView: View {
     @State private var customShiftEditIndex: Int? = nil
     @State private var customShiftText: String = ""
 
+    // 睡前通知
+    @State private var bedtimeEnabled: Bool = ReminderScheduler.isBedtimeReminderEnabled
+    @State private var bedtimeTime: Date = Self.makeTimeDate(hour: ReminderScheduler.bedtimeHour, minute: ReminderScheduler.bedtimeMinute)
+
+    // JSON 备份与恢复
+    @State private var backupDocument = KyleDeskBackupDocument()
+    @State private var showingBackupExporter: Bool = false
+    @State private var showingBackupImporter: Bool = false
+    @State private var pendingRestoreData: Data? = nil
+    @State private var showingRestoreModeDialog: Bool = false
+    @State private var backupFeedbackMessage: String?
+
+    // DeepSeek API Key (Keychain)
+    @State private var deepSeekKeyInput: String = ""
+    @State private var deepSeekStatusText: String = DeepSeekKeychainStore.hasAPIKey ? "已配置（保存在系统 Keychain）" : "未配置（仍可使用免费公开片库/Steam）"
+    @State private var isTestingDeepSeek: Bool = false
+
+    // 日历同步
+    @State private var isSyncingCalendar: Bool = false
+
     private let calendar = Calendar.mondayFirst
+
+    private var draftAnomalies: [UUID: String] {
+        ShiftInsightsService.detectAnomalies(in: parsedDrafts)
+    }
 
     var body: some View {
         Form {
@@ -56,6 +82,9 @@ struct ScheduleImportView: View {
                 previewDraftsSection
             }
 
+            bedtimeReminderSection
+            backupRestoreSection
+            deepSeekSettingsSection
             scheduleDataManagementSection
         }
         .navigationTitle("三表导入与设置")
@@ -66,7 +95,6 @@ struct ScheduleImportView: View {
                     Button("关闭") { dismiss() }
                 }
             }
-
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button(role: .destructive) {
@@ -90,12 +118,61 @@ struct ScheduleImportView: View {
         }
         .onAppear {
             myCategoryRaw = StaffCategory.resolve(myCategoryRaw).rawValue
+            if deepSeekKeyInput.isEmpty, let existing = DeepSeekKeychainStore.loadAPIKey() {
+                deepSeekKeyInput = existing
+            }
         }
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
             Task { await handlePickedPhoto(newItem) }
         }
-        .alert("导入失败", isPresented: Binding(
+        .fileExporter(
+            isPresented: $showingBackupExporter,
+            document: backupDocument,
+            contentType: .json,
+            defaultFilename: "KyleDesk-Backup-\(Self.filenameDateStamp()).json"
+        ) { result in
+            switch result {
+            case .success:
+                backupFeedbackMessage = "备份 JSON 已导出"
+            case .failure(let err):
+                errorMessage = "导出失败：\(err.localizedDescription)"
+            }
+        }
+        .fileImporter(
+            isPresented: $showingBackupImporter,
+            allowedContentTypes: [.json],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                let didStart = url.startAccessingSecurityScopedResource()
+                defer { if didStart { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    pendingRestoreData = try Data(contentsOf: url)
+                    showingRestoreModeDialog = true
+                } catch {
+                    errorMessage = "读取备份文件失败：\(error.localizedDescription)"
+                }
+            case .failure(let err):
+                errorMessage = "选择备份文件失败：\(err.localizedDescription)"
+            }
+        }
+        .confirmationDialog("选择恢复方式", isPresented: $showingRestoreModeDialog, titleVisibility: .visible) {
+            Button("合并恢复（保留现有数据，按 ID 去重）") {
+                applyBackupRestore(mode: .merge)
+            }
+            Button("覆盖恢复（清空后还原备份）", role: .destructive) {
+                applyBackupRestore(mode: .replaceAll)
+            }
+            Button("取消", role: .cancel) {
+                pendingRestoreData = nil
+            }
+        } message: {
+            Text("JSON 备份包含排班、影游备忘、订阅、倒计时、心愿商品、旅行清单及主题与布局偏好。")
+        }
+        .alert("操作提示", isPresented: Binding(
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
         )) {
@@ -124,9 +201,7 @@ struct ScheduleImportView: View {
                         pendingDeleteScope = nil
                     }
                 }
-                Button("取消", role: .cancel) {
-                    pendingDeleteScope = nil
-                }
+                Button("取消", role: .cancel) { pendingDeleteScope = nil }
             }
         } message: {
             if let scope = pendingDeleteScope {
@@ -134,7 +209,7 @@ struct ScheduleImportView: View {
                 case .selectedWeek:
                     Text("将删除 \(selectedWeekRangeText) 全部 3 个分组共 \(selectedWeekEntries.count) 条排班记录，删除后无法恢复。")
                 case .all:
-                    Text("将清空本地所有周共 \(allEntries.count) 条排班记录与导入批次，订阅倒数和心愿清单不受影响，删除后无法恢复。")
+                    Text("将清空本地所有周共 \(allEntries.count) 条排班记录与导入批次，订阅倒数和心愿清单不受影响。")
                 }
             }
         }
@@ -149,9 +224,7 @@ struct ScheduleImportView: View {
             )
         ) {
             TextField("如：正1+夜辅 / 产假50 / 培训", text: $customShiftText)
-            Button("取消", role: .cancel) {
-                customShiftEditIndex = nil
-            }
+            Button("取消", role: .cancel) { customShiftEditIndex = nil }
             Button("保存") {
                 if let idx = customShiftEditIndex, parsedDrafts.indices.contains(idx) {
                     let (newType, newLabel) = ShiftType.parse(from: customShiftText)
@@ -186,7 +259,7 @@ struct ScheduleImportView: View {
         } header: {
             Text("个人身份绑定")
         } footer: {
-            Text("绑定后，首页会自动展示“我”今日与明日班次，并在排班页列表中高亮突出。")
+            Text("绑定后，首页挂绳工牌自动展示今日与明日班次，并用于同班搭子匹配与月度统计。")
         }
     }
 
@@ -219,9 +292,7 @@ struct ScheduleImportView: View {
                     }
                 }
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    selectedCategory = category
-                }
+                .onTapGesture { selectedCategory = category }
             }
         }
     }
@@ -242,7 +313,7 @@ struct ScheduleImportView: View {
                     if isRecognizing {
                         HStack(spacing: 6) {
                             ProgressView()
-                            Text("正在逐格精准识别...")
+                            Text("逐格识别中")
                                 .font(.caption)
                                 .foregroundStyle(AppTheme.textMuted)
                         }
@@ -255,8 +326,9 @@ struct ScheduleImportView: View {
             Button {
                 pasteAndParseFromClipboard()
             } label: {
-                Label("从剪贴板粘贴并解析", systemImage: "doc.on.clipboard")
+                Label("从剪贴板粘贴图片或文本并解析", systemImage: "doc.on.clipboard")
             }
+            .disabled(isRecognizing)
             #endif
 
             if let statusMessage {
@@ -286,10 +358,7 @@ struct ScheduleImportView: View {
                         .font(.caption.monospaced())
                         .frame(minHeight: 112)
                         .padding(8)
-                        .background(
-                            RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                                .fill(AppTheme.raised)
-                        )
+                        .background(RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous).fill(AppTheme.raised))
 
                     Button("解析表格文本") {
                         parseCurrentText()
@@ -302,7 +371,7 @@ struct ScheduleImportView: View {
         } header: {
             Text("导入第 \(selectedCategory.displayOrder + 1) 张表：\(selectedCategory.rawValue)")
         } footer: {
-            Text("支持“姓名, 周一, 周二...”或带日期表头（如 2026.12.28 / 12/7），自动识别归类：含“正”/“早”/摆药-艾办/调配/加药-住院/01机-住院→早班，中1~3/中班→中班，夜/下/夜辅→夜班，含“休”“假”→休息。")
+            Text("支持“姓名, 周一, 周二...”或带日期表头；剪贴板支持直接粘贴排班截图或文字。")
         }
     }
 
@@ -317,10 +386,8 @@ struct ScheduleImportView: View {
     private var previewPersonNames: [String] {
         var seen = Set<String>()
         var ordered: [String] = []
-        for draft in parsedDrafts {
-            if seen.insert(draft.personName).inserted {
-                ordered.append(draft.personName)
-            }
+        for draft in parsedDrafts where seen.insert(draft.personName).inserted {
+            ordered.append(draft.personName)
         }
         return ordered
     }
@@ -330,9 +397,7 @@ struct ScheduleImportView: View {
     }
 
     private func draftIndex(personName: String, date: Date) -> Int? {
-        parsedDrafts.firstIndex {
-            $0.personName == personName && calendar.isDate($0.date, inSameDayAs: date)
-        }
+        parsedDrafts.firstIndex { $0.personName == personName && calendar.isDate($0.date, inSameDayAs: date) }
     }
 
     private func weekdayShortLabel(_ date: Date) -> String {
@@ -352,11 +417,23 @@ struct ScheduleImportView: View {
     private var previewDraftsSection: some View {
         let persons = previewPersonNames
         let dates = previewDates
+        let anomalies = draftAnomalies
 
         return Section {
+            if !anomalies.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Circle()
+                        .fill(AppTheme.warning)
+                        .frame(width: 8, height: 8)
+                        .padding(.top, 5)
+                    Text("黄点自检发现 \(anomalies.count) 处疑似异常班次（如夜班次日未接「下」或未识别班型），点对应单元格即可查看原因并修正。")
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.warning)
+                }
+            }
+
             ScrollView(.horizontal, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 0) {
-                    // 表头行：姓名 + 日期列
                     HStack(spacing: 6) {
                         Text("姓名")
                             .font(.caption.weight(.semibold))
@@ -379,10 +456,8 @@ struct ScheduleImportView: View {
                     .padding(.horizontal, 8)
                     .background(AppTheme.raised)
 
-                    Divider()
-                        .overlay(AppTheme.hairline)
+                    Divider().overlay(AppTheme.hairline)
 
-                    // 人员与每日班次二维矩阵
                     ForEach(Array(persons.enumerated()), id: \.element) { rowIdx, personName in
                         let isMe = !myStaffName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             && (personName == myStaffName || personName.contains(myStaffName))
@@ -398,7 +473,13 @@ struct ScheduleImportView: View {
                             ForEach(dates, id: \.self) { date in
                                 if let idx = draftIndex(personName: personName, date: date) {
                                     let draft = parsedDrafts[idx]
+                                    let anomalyMsg = anomalies[draft.id]
                                     Menu {
+                                        if let anomalyMsg {
+                                            Section("异常提示") {
+                                                Text(anomalyMsg)
+                                            }
+                                        }
                                         ForEach(previewCorrectionCodes, id: \.self) { code in
                                             Button(code) {
                                                 let (newType, newLabel) = ShiftType.parse(from: code)
@@ -414,13 +495,23 @@ struct ScheduleImportView: View {
                                             Label("自定义班次...", systemImage: "pencil")
                                         }
                                     } label: {
-                                        ShiftBadge(
-                                            shiftType: draft.shiftType,
-                                            rawLabel: draft.rawShiftLabel,
-                                            compact: true,
-                                            hideCategoryLabel: true
-                                        )
-                                        .frame(width: 108)
+                                        ZStack(alignment: .topTrailing) {
+                                            ShiftBadge(
+                                                shiftType: draft.shiftType,
+                                                rawLabel: draft.rawShiftLabel,
+                                                compact: true,
+                                                hideCategoryLabel: true
+                                            )
+                                            .frame(width: 108)
+
+                                            if anomalyMsg != nil {
+                                                Circle()
+                                                    .fill(Color(red: 0.96, green: 0.62, blue: 0.04))
+                                                    .frame(width: 8, height: 8)
+                                                    .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
+                                                    .offset(x: -4, y: -3)
+                                            }
+                                        }
                                     }
                                     .buttonStyle(.plain)
                                 } else {
@@ -436,16 +527,12 @@ struct ScheduleImportView: View {
                         .background(isMe ? AppTheme.accent.opacity(0.08) : Color.clear)
 
                         if rowIdx < persons.count - 1 {
-                            Divider()
-                                .overlay(AppTheme.hairline)
+                            Divider().overlay(AppTheme.hairline)
                         }
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous)
-                        .strokeBorder(AppTheme.hairline, lineWidth: 1)
-                )
+                .overlay(RoundedRectangle(cornerRadius: AppTheme.innerCardRadius, style: .continuous).strokeBorder(AppTheme.hairline, lineWidth: 1))
             }
             .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
 
@@ -457,9 +544,129 @@ struct ScheduleImportView: View {
             }
             .liquidGlassProminentAction()
         } header: {
-            Text("解析预览（共 \(persons.count) 人 · \(parsedDrafts.count) 条 · 点任意格可微调）")
+            Text("解析预览（\(persons.count) 人 · \(parsedDrafts.count) 条 · 异常 \(anomalies.count) 处）")
         } footer: {
-            Text("表格已按二维列对齐解析；左右滑动核对每天班次，点击任意班次标签即可微调。")
+            Text("表格已按二维列对齐解析；黄点代表疑似异常班次，点任意格即可微调。")
+        }
+    }
+
+    // MARK: - 睡前通知 & 日历同步
+
+    private var bedtimeReminderSection: some View {
+        Section {
+            Toggle("睡前推送明日班次与穿衣建议", isOn: $bedtimeEnabled)
+                .onChange(of: bedtimeEnabled) { _, enabled in
+                    ReminderScheduler.isBedtimeReminderEnabled = enabled
+                    Task {
+                        await ReminderScheduler.requestAuthorization()
+                        rescheduleShiftNotifications()
+                    }
+                }
+
+            if bedtimeEnabled {
+                DatePicker("提醒时间", selection: $bedtimeTime, displayedComponents: .hourAndMinute)
+                    .onChange(of: bedtimeTime) { _, newTime in
+                        let comps = Calendar.current.dateComponents([.hour, .minute], from: newTime)
+                        ReminderScheduler.bedtimeHour = comps.hour ?? 21
+                        ReminderScheduler.bedtimeMinute = comps.minute ?? 30
+                        rescheduleShiftNotifications()
+                    }
+            }
+
+            Button {
+                syncShiftsToCalendar()
+            } label: {
+                HStack {
+                    Label("一键同步排班到系统日历", systemImage: "calendar.badge.plus")
+                    Spacer()
+                    if isSyncingCalendar { ProgressView().controlSize(.small) }
+                }
+            }
+            .disabled(isSyncingCalendar)
+        } header: {
+            Text("提醒与系统日历")
+        } footer: {
+            Text("睡前通知包含次日班型、同班搭子与明日天气穿衣建议；日历会写入独立的「KyleDesk 排班」日历。")
+        }
+    }
+
+    // MARK: - 一键 JSON 备份与恢复
+
+    private var backupRestoreSection: some View {
+        Section {
+            Button {
+                prepareJSONExport()
+            } label: {
+                Label("导出全部数据备份 (JSON)", systemImage: "square.and.arrow.up")
+            }
+
+            Button {
+                showingBackupImporter = true
+            } label: {
+                Label("从 JSON 备份恢复", systemImage: "square.and.arrow.down")
+            }
+
+            if let backupFeedbackMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                    Text(backupFeedbackMessage)
+                }
+                .font(.caption)
+                .foregroundStyle(AppTheme.positive)
+            }
+        } header: {
+            Text("一键 JSON 备份与恢复")
+        } footer: {
+            Text("涵盖排班、影游备忘、订阅、倒计时、想买清单、旅行心愿与桌面布局/主题偏好（不含 DeepSeek API 密钥）。")
+        }
+    }
+
+    // MARK: - 影游 AI 增强 (DeepSeek Keychain)
+
+    private var deepSeekSettingsSection: some View {
+        Section {
+            SecureField("输入 DeepSeek API Key (sk-...)", text: $deepSeekKeyInput)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+
+            HStack(spacing: 12) {
+                Button("保存密钥") {
+                    if DeepSeekKeychainStore.saveAPIKey(deepSeekKeyInput) {
+                        deepSeekStatusText = "已安全保存至系统 Keychain"
+                    } else {
+                        deepSeekStatusText = "已清空密钥"
+                    }
+                }
+                .foregroundStyle(AppTheme.accent)
+
+                Button {
+                    testDeepSeek()
+                } label: {
+                    HStack(spacing: 4) {
+                        if isTestingDeepSeek { ProgressView().controlSize(.small) }
+                        Text("测试连接")
+                    }
+                }
+                .disabled(deepSeekKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTestingDeepSeek)
+
+                Spacer()
+
+                if DeepSeekKeychainStore.hasAPIKey {
+                    Button("清除", role: .destructive) {
+                        DeepSeekKeychainStore.deleteAPIKey()
+                        deepSeekKeyInput = ""
+                        deepSeekStatusText = "已清除密钥"
+                    }
+                }
+            }
+
+            Text(deepSeekStatusText)
+                .font(.caption)
+                .foregroundStyle(AppTheme.textMuted)
+        } header: {
+            Text("影游备忘 AI 增强（可选 · DeepSeek）")
+        } footer: {
+            Text("未配置密钥时仍可免费自动匹配电影/游戏封面与资料；填入密钥后可补充中文简介、导演/开发商与口碑评分。密钥仅保存在本机 Keychain。")
         }
     }
 
@@ -504,60 +711,12 @@ struct ScheduleImportView: View {
         }
     }
 
-    // MARK: - Week Range & Deletion Helpers
-
-    private var normalizedWeekStart: Date {
-        calendar.startOfMondayWeek(for: weekStartDate)
-    }
-
-    private var selectedWeekEnd: Date {
-        calendar.date(byAdding: .day, value: 7, to: normalizedWeekStart) ?? normalizedWeekStart
-    }
-
-    private var isSelectedWeekCurrentWeek: Bool {
-        calendar.isDate(normalizedWeekStart, inSameDayAs: calendar.startOfMondayWeek(for: .now))
-    }
-
-    private var selectedWeekEntries: [ShiftEntry] {
-        allEntries.filter { $0.date >= normalizedWeekStart && $0.date < selectedWeekEnd }
-    }
-
-    private var selectedWeekBatches: [WeeklyImportBatch] {
-        batches.filter { $0.weekStartDate >= normalizedWeekStart && $0.weekStartDate < selectedWeekEnd }
-    }
-
-    private var selectedWeekRangeText: String {
-        let start = normalizedWeekStart
-        let end = calendar.date(byAdding: .day, value: 6, to: start) ?? start
-        let m1 = calendar.component(.month, from: start)
-        let d1 = calendar.component(.day, from: start)
-        let m2 = calendar.component(.month, from: end)
-        let d2 = calendar.component(.day, from: end)
-        return "\(m1)月\(d1)日—\(m2)月\(d2)日"
-    }
-
-    private var selectedWeekActionTitle: String {
-        isSelectedWeekCurrentWeek ? "删除本周排班数据" : "删除所选周排班数据"
-    }
-
-    private var deleteConfirmationTitle: String {
-        switch pendingDeleteScope {
-        case .selectedWeek:
-            return "删除\(isSelectedWeekCurrentWeek ? "本周" : "所选周")排班数据"
-        case .all:
-            return "删除全部排班数据"
-        case nil:
-            return ""
-        }
-    }
-
     // MARK: - Actions
 
     private func handlePickedPhoto(_ item: PhotosPickerItem) async {
         isRecognizing = true
         statusMessage = nil
         defer { isRecognizing = false }
-
         do {
             guard let data = try await item.loadTransferable(type: Data.self) else {
                 throw ScheduleParseError.imageDecodingFailed
@@ -566,6 +725,18 @@ struct ScheduleImportView: View {
             guard let image = UIImage(data: data) else {
                 throw ScheduleParseError.imageDecodingFailed
             }
+            await runOCR(on: image)
+            #else
+            throw ScheduleParseError.visionUnavailable
+            #endif
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    #if canImport(UIKit) && canImport(Vision)
+    private func runOCR(on image: UIImage) async {
+        do {
             let result = try await ScheduleParserService.parseImage(
                 image,
                 category: selectedCategory,
@@ -581,13 +752,11 @@ struct ScheduleImportView: View {
             } else {
                 statusMessage = "\(result.recognitionMethod) · \(result.personCount) 人共 \(result.drafts.count) 条"
             }
-            #else
-            throw ScheduleParseError.visionUnavailable
-            #endif
         } catch {
             errorMessage = error.localizedDescription
         }
     }
+    #endif
 
     private func parseCurrentText() {
         let drafts = ScheduleParserService.parseTableText(
@@ -606,9 +775,21 @@ struct ScheduleImportView: View {
 
     #if canImport(UIKit)
     private func pasteAndParseFromClipboard() {
+        #if canImport(Vision)
+        if let pastedImage = UIPasteboard.general.image {
+            isRecognizing = true
+            statusMessage = nil
+            Task {
+                await runOCR(on: pastedImage)
+                isRecognizing = false
+            }
+            return
+        }
+        #endif
+
         guard let pasted = UIPasteboard.general.string,
               !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            errorMessage = "剪贴板中暂无文本，请先从微信或表格复制排班内容。"
+            errorMessage = "剪贴板中暂无图片或文本，请先复制排班截图或表格内容。"
             return
         }
         rawTableText = pasted
@@ -621,52 +802,145 @@ struct ScheduleImportView: View {
         let start = calendar.startOfMondayWeek(for: weekStartDate)
         let end = calendar.date(byAdding: .day, value: 7, to: start) ?? start
 
-        // 覆盖同一周、同一分组的旧排班，防止重复
         for existing in allEntries where existing.category == selectedCategory && existing.date >= start && existing.date < end {
             modelContext.delete(existing)
         }
 
         for draft in parsedDrafts {
-            let entry = ShiftEntry(
+            modelContext.insert(ShiftEntry(
                 date: draft.date,
                 personName: draft.personName,
                 category: draft.category,
                 shiftType: draft.shiftType,
                 rawShiftLabel: draft.rawShiftLabel,
                 batchId: batchId
-            )
-            modelContext.insert(entry)
+            ))
         }
 
-        let batch = WeeklyImportBatch(
+        modelContext.insert(WeeklyImportBatch(
             id: batchId,
             weekStartDate: start,
             category: selectedCategory,
             sourceDescription: "文本/OCR导入",
             entryCount: parsedDrafts.count
-        )
-        modelContext.insert(batch)
+        ))
         SampleDataSeeder.markSchedulesSeededOrManaged()
         try? modelContext.save()
+
+        rescheduleShiftNotifications()
+        let refreshedEntries = (try? modelContext.fetch(FetchDescriptor<ShiftEntry>())) ?? allEntries
+        WidgetSnapshotStore.updateFromAppData(
+            allEntries: refreshedEntries,
+            myName: myStaffName,
+            myCategory: StaffCategory.resolve(myCategoryRaw),
+            weatherReport: WeatherManager.shared.report,
+            countdowns: countdowns
+        )
 
         statusMessage = "已保存 \(selectedCategory.rawValue) 共 \(parsedDrafts.count) 条排班"
         parsedDrafts = []
         rawTableText = ""
         saveSuccessTrigger += 1
 
-        if isModal {
-            dismiss()
+        if isModal { dismiss() }
+    }
+
+    private func rescheduleShiftNotifications() {
+        let latest = (try? modelContext.fetch(FetchDescriptor<ShiftEntry>())) ?? allEntries
+        ReminderScheduler.scheduleUpcomingShifts(
+            allEntries: latest,
+            myName: myStaffName,
+            myCategory: StaffCategory.resolve(myCategoryRaw),
+            weatherReport: WeatherManager.shared.report
+        )
+    }
+
+    private func syncShiftsToCalendar() {
+        isSyncingCalendar = true
+        Task {
+            let result = await CalendarSyncService.syncMyShifts(
+                allEntries: allEntries,
+                myName: myStaffName,
+                myCategory: StaffCategory.resolve(myCategoryRaw),
+                monthAnchor: nil
+            )
+            await MainActor.run {
+                isSyncingCalendar = false
+                switch result {
+                case .success(let msg): statusMessage = msg
+                case .failure(let err): errorMessage = err.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func prepareJSONExport() {
+        do {
+            let data = try BackupRestoreService.exportBackupData(context: modelContext)
+            backupDocument = KyleDeskBackupDocument(data: data)
+            showingBackupExporter = true
+        } catch {
+            errorMessage = "生成备份失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func applyBackupRestore(mode: BackupRestoreMode) {
+        guard let data = pendingRestoreData else { return }
+        pendingRestoreData = nil
+        do {
+            let summary = try BackupRestoreService.importBackupData(data, mode: mode, context: modelContext)
+            backupFeedbackMessage = summary
+            saveSuccessTrigger += 1
+            rescheduleShiftNotifications()
+        } catch {
+            errorMessage = "恢复备份失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func testDeepSeek() {
+        isTestingDeepSeek = true
+        let key = deepSeekKeyInput
+        Task {
+            let (ok, message) = await MediaMetadataService.testDeepSeekConnection(apiKey: key)
+            await MainActor.run {
+                isTestingDeepSeek = false
+                deepSeekStatusText = message
+                if ok { _ = DeepSeekKeychainStore.saveAPIKey(key) }
+            }
+        }
+    }
+
+    // MARK: - Deletion & Helpers
+
+    private var normalizedWeekStart: Date { calendar.startOfMondayWeek(for: weekStartDate) }
+    private var selectedWeekEnd: Date { calendar.date(byAdding: .day, value: 7, to: normalizedWeekStart) ?? normalizedWeekStart }
+    private var isSelectedWeekCurrentWeek: Bool {
+        calendar.isDate(normalizedWeekStart, inSameDayAs: calendar.startOfMondayWeek(for: .now))
+    }
+    private var selectedWeekEntries: [ShiftEntry] {
+        allEntries.filter { $0.date >= normalizedWeekStart && $0.date < selectedWeekEnd }
+    }
+    private var selectedWeekBatches: [WeeklyImportBatch] {
+        batches.filter { $0.weekStartDate >= normalizedWeekStart && $0.weekStartDate < selectedWeekEnd }
+    }
+    private var selectedWeekRangeText: String {
+        let start = normalizedWeekStart
+        let end = calendar.date(byAdding: .day, value: 6, to: start) ?? start
+        return "\(calendar.component(.month, from: start))月\(calendar.component(.day, from: start))日—\(calendar.component(.month, from: end))月\(calendar.component(.day, from: end))日"
+    }
+    private var selectedWeekActionTitle: String { isSelectedWeekCurrentWeek ? "删除本周排班数据" : "删除所选周排班数据" }
+    private var deleteConfirmationTitle: String {
+        switch pendingDeleteScope {
+        case .selectedWeek: return "删除\(isSelectedWeekCurrentWeek ? "本周" : "所选周")排班数据"
+        case .all: return "删除全部排班数据"
+        case nil: return ""
         }
     }
 
     private func deleteSelectedWeekSchedules() {
         let deletedCount = selectedWeekEntries.count
-        for entry in selectedWeekEntries {
-            modelContext.delete(entry)
-        }
-        for batch in selectedWeekBatches {
-            modelContext.delete(batch)
-        }
+        for entry in selectedWeekEntries { modelContext.delete(entry) }
+        for batch in selectedWeekBatches { modelContext.delete(batch) }
         SampleDataSeeder.markSchedulesSeededOrManaged()
         try? modelContext.save()
         deleteFeedbackTrigger += 1
@@ -675,12 +949,8 @@ struct ScheduleImportView: View {
 
     private func deleteAllSchedules() {
         let deletedCount = allEntries.count
-        for entry in allEntries {
-            modelContext.delete(entry)
-        }
-        for batch in batches {
-            modelContext.delete(batch)
-        }
+        for entry in allEntries { modelContext.delete(entry) }
+        for batch in batches { modelContext.delete(batch) }
         SampleDataSeeder.markSchedulesSeededOrManaged()
         try? modelContext.save()
         deleteFeedbackTrigger += 1
@@ -688,11 +958,7 @@ struct ScheduleImportView: View {
     }
 
     private func countEntriesForWeek(category: StaffCategory) -> Int {
-        let start = normalizedWeekStart
-        let end = selectedWeekEnd
-        return allEntries.filter {
-            $0.category == category && $0.date >= start && $0.date < end
-        }.count
+        allEntries.filter { $0.category == category && $0.date >= normalizedWeekStart && $0.date < selectedWeekEnd }.count
     }
 
     private func sampleText(for category: StaffCategory) -> String {
@@ -722,5 +988,15 @@ struct ScheduleImportView: View {
 
     private static func defaultWeekStart() -> Date {
         Calendar.mondayFirst.startOfMondayWeek(for: .now)
+    }
+
+    private static func makeTimeDate(hour: Int, minute: Int) -> Date {
+        Calendar.current.date(bySettingHour: hour, minute: minute, second: 0, of: .now) ?? .now
+    }
+
+    private static func filenameDateStamp() -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd"
+        return fmt.string(from: .now)
     }
 }

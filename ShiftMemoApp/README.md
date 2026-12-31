@@ -78,3 +78,23 @@
 ### 方式 B：使用 Mac（Xcode 16+）
 1. 解压 `ShiftMemoApp_XcodeDemo.zip`，双击打开 `ShiftMemoApp/ShiftMemoApp.xcodeproj`。
 2. 选择 iPhone 模拟器或真机，按 `Cmd + R` 编译运行（用 Xcode 26 SDK 编译时将自动激活完整系统级 Liquid Glass 效果）。
+
+---
+
+## v0.4 更新说明（拟物桌面手账改版与功能升级）
+
+- **实物拟物 UI 与 unslop 暖调桌面**：白天为暖白手账纸 + 浅棕缝线皮 + 拉丝银铝，夜间为深炭桌垫 + 暗咖皮 + 太空灰钛；背景默认采用克制的低饱和「流体毛玻璃」（iOS 18+ `MeshGradient`），可在首页右上角调色盘随时切换回「静谧手账纸」。
+- **11 枚微缩 3D 图标**：5 件穿搭衣物（羽绒服、风衣、卫衣、短袖、雨伞）与 6 枚气象图标已打包进 `Assets.xcassets`。
+- **首页模块化布局**：首页右上角 `square.grid.2x2` 可自由拖拽排序或显隐 5 个模块（挂绳工牌 / 微缩气象窗与木质衣架 / 撕页台历与连班电池 / 同班搭子 / 翻页倒计时）。
+- **排班洞察、异常自检与日历同步**：
+  - 同班搭子严格匹配：`调配` → 早八点半实习生；`中班` → 中1/中2及中班实习生；`01机`/`加药` → 独立岗位无搭子；`正班` → 正1/正2及正班见习第三方人员。
+  - 导入预览提供黄点异常自检（如「夜」班次日未接「下」或未识别班型），并支持直接从剪贴板粘贴排班截图进行 OCR。
+  - 新增月度班次统计、睡前次日班次/搭子/穿衣通知及 `EventKit` 一键同步至「KyleDesk 排班」系统日历。
+- **想买清单 Bug 修复与 60fps 优化**：剥离淘口令与满减券噪点根治个位数价格 Bug；自动抓取并压缩商品封面缩略图；移除 30Hz 全局陀螺仪重绘与常驻大半径 blur，按需挂载翻牌背面。
+- **影游自动匹配封面与资料**：新建影游备忘支持免费 iTunes / Steam 公开库自动匹配封面与信息，并可在设置页填入可选的 DeepSeek API Key（仅存本机 Keychain，不随 JSON 备份导出）。
+- **一键 JSON 备份与恢复**：在「排班 → 右上角导入与设置」中支持导出/恢复全部 8 类 SwiftData 模型与界面偏好（合并或覆盖）。
+- **WidgetKit 小组件与签名说明**：
+  - 工程新增 `KyleDeskWidgetExtension`（支持小号/中号桌面组件及锁屏矩形/行内组件），默认**不强制绑定 entitlements 文件**，方便个人免费 Apple ID 直接编译运行（未开启 App Group 时小组件显示预览占位，主 App 绝不崩溃）。
+  - 若使用付费开发者账号或支持 App Group 的侧载工具，请在 Xcode 的 **ShiftMemoApp** 与 **KyleDeskWidgetExtension** 两个 Target 的 `Signing & Capabilities` 中勾选同一个 App Group：`group.com.personal.ShiftMemoApp`，即可实现主 App 与桌面/锁屏小组件实时同步。
+  - 若使用个人免费 Apple ID 真机调试，请确保在两个 Target 下同时选中你的 Personal Team。
+

@@ -1,5 +1,9 @@
 import Foundation
 import CoreFoundation
+import ImageIO
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// 从京东 / 淘宝 / 天猫 / 拼多多分享口令或链接解析出的商品草稿
 struct ImportedProductDraft: Sendable {
@@ -11,6 +15,7 @@ struct ImportedProductDraft: Sendable {
     var title: String
     var currentPrice: Double?
     var coverImageURL: String
+    var coverImageData: Data? = nil
     var suggestedGroup: String
     var historicalLowPrice: Double?
     var historicalLowNote: String
@@ -20,8 +25,9 @@ struct ImportedProductDraft: Sendable {
 }
 
 /// 电商链接解析与全网公开好价/历史低价查询服务
+/// - 已修复淘口令数字/优惠券数字被误抓为个位数价格的严重 Bug
+/// - 自动识别并下载下采样商品封面图（<=420px JPEG），离线/无 Referer 也能瞬时显示
 /// - 仅访问公开商品元信息与公开折扣搜索页，不做任何验证码绕过或登录态爬取
-/// - 若目标站点返回风控页或超时，立即平滑降级并提示用户通过内置比价浏览器查看
 enum ProductLinkCompareService {
 
     private static let mobileUserAgent =
@@ -64,7 +70,7 @@ enum ProductLinkCompareService {
         let sku = canonical.sku
         let canonicalURL = canonical.url
 
-        // Step C: 从页面 HTML 解析 OpenGraph / JSON-LD / 内嵌字段
+        // Step C: 从页面 HTML 解析 OpenGraph / Twitter / JSON-LD / CDN 图片与价格
         if !pageHTML.isEmpty && !looksLikeVerificationPage(pageHTML) {
             let meta = extractMetadata(from: pageHTML)
             fetchedTitle = meta.title
@@ -72,7 +78,7 @@ enum ProductLinkCompareService {
             fetchedPrice = meta.price
         }
 
-        var currentPrice = fetchedPrice ?? sharePrice
+        var currentPrice = pickMostPlausiblePrice(primary: fetchedPrice, fallback: sharePrice)
 
         // Step D: 若识别到京东 SKU，尝试查询公开价格接口
         var history: [WishPricePoint] = []
@@ -110,14 +116,17 @@ enum ProductLinkCompareService {
             finalTitle = ""
         }
 
-        // Step E: 公开好价搜索（提取跨平台历史好价低点与比价参考）
+        // Step E: 公开好价搜索（提取跨平台历史好价低点 + 备用商品缩略图）
         var historicalLowPrice: Double? = nil
         var historicalLowNote = "点击比价雷达查看完整史低曲线"
         var dealFoundCount = 0
+        var dealFallbackImage = ""
 
         let searchKeyword = buildSearchKeyword(from: finalTitle)
         if !searchKeyword.isEmpty {
-            let deals = await fetchPublicDealQuotes(keyword: searchKeyword, anchorPrice: currentPrice)
+            let dealResult = await fetchPublicDealQuotes(keyword: searchKeyword, anchorPrice: currentPrice)
+            let deals = dealResult.quotes
+            dealFallbackImage = dealResult.fallbackImageURL
             dealFoundCount = deals.count
             for deal in deals {
                 quotes.append(deal)
@@ -134,6 +143,12 @@ enum ProductLinkCompareService {
             }
         }
 
+        // 若当前仍无有效价格，回退采用好价中位数而非个位数噪点
+        if currentPrice == nil, !quotes.isEmpty {
+            let sorted = quotes.map(\.price).sorted()
+            currentPrice = sorted[sorted.count / 2]
+        }
+
         if let price = currentPrice, price > 0 {
             history.append(WishPricePoint(date: .now, price: price, tag: "当前价"))
             if quotes.isEmpty && platform != .manual {
@@ -146,6 +161,21 @@ enum ProductLinkCompareService {
             }
         }
 
+        // Step F: 下载并下采样商品封面图（先试原页图，再试公开好价卡片图）
+        var finalImageURL = fetchedImage
+        var coverData: Data? = nil
+        if !fetchedImage.isEmpty {
+            coverData = await downloadCoverThumbnail(urlString: fetchedImage, platform: platform)
+        }
+        if coverData == nil && !dealFallbackImage.isEmpty {
+            coverData = await downloadCoverThumbnail(urlString: dealFallbackImage, platform: .other)
+            if coverData != nil {
+                finalImageURL = dealFallbackImage
+            }
+        } else if finalImageURL.isEmpty && !dealFallbackImage.isEmpty {
+            finalImageURL = dealFallbackImage
+        }
+
         let dedupedQuotes = deduplicateQuotes(quotes)
         let suggestedGroup = suggestGroup(for: finalTitle, availableGroups: availableGroups)
 
@@ -156,12 +186,15 @@ enum ProductLinkCompareService {
             statusParts.append("已提取\(platform.rawValue)链接")
         }
         if let price = currentPrice, price > 0 {
-            statusParts.append("当前约 ¥\(Int(price.rounded()))")
+            statusParts.append("当前约 ¥\(formatPrice(price))")
         }
         if let low = historicalLowPrice, low > 0 {
-            statusParts.append("参考史低 ¥\(Int(low.rounded()))（\(dealFoundCount)条好价）")
+            statusParts.append("参考史低 ¥\(formatPrice(low))（\(dealFoundCount)条好价）")
         } else {
             statusParts.append("可打开比价雷达查历史曲线")
+        }
+        if coverData != nil {
+            statusParts.append("已导入封面图")
         }
 
         return ImportedProductDraft(
@@ -172,7 +205,8 @@ enum ProductLinkCompareService {
             sku: sku,
             title: finalTitle,
             currentPrice: currentPrice,
-            coverImageURL: fetchedImage,
+            coverImageURL: finalImageURL,
+            coverImageData: coverData,
             suggestedGroup: suggestedGroup,
             historicalLowPrice: historicalLowPrice,
             historicalLowNote: historicalLowNote,
@@ -182,7 +216,7 @@ enum ProductLinkCompareService {
         )
     }
 
-    /// 对已有清单商品一键刷新最新公开价格与跨平台好价低点
+    /// 对已有清单商品一键刷新最新公开价格、补全封面与跨平台好价低点
     @MainActor
     static func refreshPriceAndCompare(for item: WishBuyItem) async -> String {
         var newCurrentPrice: Double? = nil
@@ -202,10 +236,24 @@ enum ProductLinkCompareService {
         }
 
         let keyword = buildSearchKeyword(from: item.name)
-        let anchor = newCurrentPrice ?? (item.estimatedPrice > 0 ? item.estimatedPrice : nil)
+        let anchor = newCurrentPrice ?? (item.estimatedPrice >= 10 ? item.estimatedPrice : nil)
+        var fallbackImageURL = ""
         if !keyword.isEmpty {
-            let deals = await fetchPublicDealQuotes(keyword: keyword, anchorPrice: anchor)
-            fetchedQuotes.append(contentsOf: deals)
+            let dealResult = await fetchPublicDealQuotes(keyword: keyword, anchorPrice: anchor)
+            fetchedQuotes.append(contentsOf: dealResult.quotes)
+            fallbackImageURL = dealResult.fallbackImageURL
+        }
+
+        // 若旧条目缺少封面图，顺手补齐缩略图
+        if item.customCoverData == nil {
+            let targetImg = !item.coverImageURL.isEmpty ? item.coverImageURL : fallbackImageURL
+            if !targetImg.isEmpty,
+               let data = await downloadCoverThumbnail(urlString: targetImg, platform: item.platform) {
+                item.customCoverData = data
+                if item.coverImageURL.isEmpty {
+                    item.coverImageURL = targetImg
+                }
+            }
         }
 
         if let fresh = newCurrentPrice, fresh > 0 {
@@ -230,17 +278,17 @@ enum ProductLinkCompareService {
 
         if let fresh = newCurrentPrice, fresh > 0 {
             if !fetchedQuotes.isEmpty, let low = item.effectiveHistoricalLow {
-                return "已更新 ¥\(Int(fresh.rounded())) · 参考史低 ¥\(Int(low.rounded()))"
+                return "已更新 ¥\(formatPrice(fresh)) · 参考史低 ¥\(formatPrice(low))"
             }
-            return "已更新最新参考价 ¥\(Int(fresh.rounded()))"
+            return "已更新最新参考价 ¥\(formatPrice(fresh))"
         }
         if !fetchedQuotes.isEmpty, let low = fetchedQuotes.min(by: { $0.price < $1.price })?.price {
-            return "已获取 \(fetchedQuotes.count) 条好价，最低参考 ¥\(Int(low.rounded()))"
+            return "已获取 \(fetchedQuotes.count) 条好价，最低参考 ¥\(formatPrice(low))"
         }
-        return "暂未获取到公开直连报价，点「比价/史低」可在网页内查看曲线"
+        return "暂未获取到公开直连报价，点「比价」可在网页内查看曲线"
     }
 
-    // MARK: - 2. 链接提取与短链展开
+    // MARK: - 2. 链接提取与价格清洗（根治淘口令 / 优惠券导致个位数价格 Bug）
 
     static func extractFirstURL(in text: String) -> String? {
         let pattern = #"https?://[A-Za-z0-9\-\._~:/\?#\[\]@!\$&'\(\)\*\+,;=%]+"#
@@ -256,7 +304,6 @@ enum ProductLinkCompareService {
     }
 
     static func extractShareTitle(from text: String) -> String {
-        // 优先提取「...」或 "..." 里的商品标题（常见于淘宝/京东 App 分享文案）
         let patterns = [
             #"「([^」]{2,80})」"#,
             #"『([^』]{2,80})』"#,
@@ -276,22 +323,105 @@ enum ProductLinkCompareService {
         return ""
     }
 
-    static func extractPrice(from text: String) -> Double? {
-        let patterns = [
-            #"(?:到手价|券后价|参考价|售价|现价|低至|¥|￥)\s*(\d{1,6}(?:\.\d{1,2})?)"#,
-            #"(\d{1,6}(?:\.\d{1,2})?)\s*元"#
+    /// 剥离淘口令 / 京口令等混合字母数字分享码（避免 `￥6xKp2...￥` 被截出个位数 `6`）
+    static func stripShareCodes(from text: String) -> String {
+        var result = text
+        let codePatterns = [
+            #"[¥￥₴₤€$《\(（]\s*[A-Za-z0-9]{6,20}\s*[¥￥₴₤€$》\)）]"#,
+            #"\b[0-9]{1,3}[¥￥₴₤€$][A-Za-z0-9]{6,18}[¥￥₴₤€$]"#,
+            #"https?://\S+"#
         ]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern),
-               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-               let range = Range(match.range(at: 1), in: text),
-               let val = Double(text[range]),
-               val >= 1 && val <= 500_000 {
-                return val
+        for pat in codePatterns {
+            if let regex = try? NSRegularExpression(pattern: pat) {
+                let range = NSRange(result.startIndex..., in: result)
+                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: " ")
             }
         }
-        return nil
+        return result
     }
+
+    /// 剥离满减券/立减/红包/定金/邮费噪点（避免 `"满99减5"` 或 `"1元券"` 覆盖真实商品价）
+    static func stripCouponNoise(from text: String) -> String {
+        var result = text
+        let noisePatterns = [
+            #"满\s*\d+(?:\.\d+)?\s*减\s*\d+(?:\.\d+)?"#,
+            #"(?:立减|直降|补贴|返现|返京豆|返卡|领券减|领)\s*\d+(?:\.\d+)?\s*元?(?:优惠券|神券|满减券|现金券|券|红包|京豆|津贴)?"#,
+            #"\d+(?:\.\d+)?\s*元(?:优惠券|神券|满减券|现金券|券|红包|京豆|定金|运费|邮费|津贴)"#,
+            #"(?:减|返)\s*\d+(?:\.\d+)?\s*元?"#,
+            #"(?:定金|邮费|运费|红包|券)(?:[:：]\s*[¥￥]?|\s*[¥￥])\d+(?:\.\d+)?"#,
+            #"(?:定金|邮费|运费|红包|券)\d+(?:\.\d+)?\s*元?"#
+        ]
+        for pat in noisePatterns {
+            if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
+                let range = NSRange(result.startIndex..., in: result)
+                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: " ")
+            }
+        }
+        return result
+    }
+
+    static func extractPrice(from text: String, allowSmallSingleDigit: Bool = false) -> Double? {
+        let sanitized = stripCouponNoise(from: stripShareCodes(from: text))
+
+        // 按语义可信度分三档匹配，且严格要求数字后不紧跟字母或数字 `(?!\d|[A-Za-z])`
+        let tieredPatterns = [
+            #"(?:到手价|券后价|实付价|实付|售价|现价|参考价|活动价|低至|抢购价)\s*[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)(?!\d|[A-Za-z])"#,
+            #"[¥￥]\s*(\d{1,6}(?:\.\d{1,2})?)(?!\d|[A-Za-z])"#,
+            #"(?<![\dA-Za-z\.])(\d{1,6}(?:\.\d{1,2})?)\s*元(?![\dA-Za-z]|券|红|减|返|运|邮|定)"#
+        ]
+
+        var allCandidates: [Double] = []
+        for pattern in tieredPatterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let matches = regex.matches(in: sanitized, range: NSRange(sanitized.startIndex..., in: sanitized))
+            var tierValues: [Double] = []
+            for match in matches {
+                guard match.numberOfRanges >= 2,
+                      let range = Range(match.range(at: 1), in: sanitized),
+                      let val = Double(sanitized[range]),
+                      val >= 1 && val <= 500_000 else {
+                    continue
+                }
+                tierValues.append(val)
+            }
+            if let realistic = tierValues.first(where: { $0 >= 10 }) {
+                return realistic
+            }
+            allCandidates.append(contentsOf: tierValues)
+        }
+
+        if let realistic = allCandidates.first(where: { $0 >= 10 }) {
+            return realistic
+        }
+        if allowSmallSingleDigit {
+            return allCandidates.first
+        }
+        // 没有 >=10 的候选时，仅接受带显式小数的金额（例如 ¥6.90），抛弃疑似口令/券的孤立整数（如 6）
+        return allCandidates.first(where: { $0.truncatingRemainder(dividingBy: 1) != 0 && $0 >= 1 })
+    }
+
+    private static func pickMostPlausiblePrice(primary: Double?, fallback: Double?) -> Double? {
+        switch (primary, fallback) {
+        case (let p?, let f?):
+            if p < 10 && f >= 10 { return f }
+            return p
+        case (let p?, nil):
+            return p
+        case (nil, let f?):
+            return f
+        case (nil, nil):
+            return nil
+        }
+    }
+
+    private static func formatPrice(_ value: Double) -> String {
+        if value.truncatingRemainder(dividingBy: 1) == 0 {
+            return String(Int(value.rounded()))
+        }
+        return String(format: "%.2f", value)
+    }
+
+    // MARK: - 3. 短链展开与元信息/图片提取
 
     private static func unwrapRedirectAndFetchHTML(urlString: String) async -> (finalURL: String, html: String) {
         guard let initialURL = URL(string: urlString) else {
@@ -411,32 +541,63 @@ enum ProductLinkCompareService {
         return (trimmed, EcommercePlatform.detect(from: trimmed), "")
     }
 
-    // MARK: - 3. 元信息提取
-
     private static func extractMetadata(from html: String) -> (title: String, imageURL: String, price: Double?) {
         let ogTitle = extractMetaContent(propertyOrName: "og:title", in: html)
         let htmlTitle = firstMatch(pattern: #"<title[^>]*>(.*?)</title>"#, in: html, options: [.caseInsensitive, .dotMatchesLineSeparators]) ?? ""
         let jsonTitle = firstMatch(pattern: #""name"\s*:\s*"([^"]{3,90})""#, in: html) ?? ""
         let rawTitle = decodeHTMLEntities(!isGenericTitle(ogTitle) ? ogTitle : (!isGenericTitle(htmlTitle) ? htmlTitle : jsonTitle))
 
-        let ogImage = extractMetaContent(propertyOrName: "og:image", in: html)
-        let jsonImage = firstMatch(pattern: #""(?:imageSrc|pic_url|image)"\s*:\s*"((?:https?:)?//[^"]+)""#, in: html) ?? ""
-        let rawImage = decodeHTMLEntities(!ogImage.isEmpty ? ogImage : jsonImage)
-            .replacingOccurrences(of: "\\/", with: "/")
-        let imageURL = normalizeImageURL(rawImage)
+        // 多重商品主图提取（排除 icon / sprite / logo / 占位图）
+        var imageCandidates: [String] = []
+        imageCandidates.append(extractMetaContent(propertyOrName: "og:image", in: html))
+        imageCandidates.append(extractMetaContent(propertyOrName: "twitter:image", in: html))
+        imageCandidates.append(contentsOf: allMatches(
+            pattern: #""(?:imageSrc|pic_url|picUrl|mainImage|itemPic|imgUrl|image)"\s*:\s*"((?:https?:)?//[^"]+)""#,
+            in: html,
+            limit: 6
+        ))
+        imageCandidates.append(contentsOf: allMatches(
+            pattern: #"data-src=["']((?:https?:)?//[^"']+(?:360buyimg|alicdn|pddpic)[^"']+)["']"#,
+            in: html,
+            limit: 6
+        ))
+        imageCandidates.append(contentsOf: allMatches(
+            pattern: #"((?:https?:)?//(?:img\d+\.360buyimg\.com|gw\.alicdn\.com|img\.alicdn\.com|img\.pddpic\.com)[^"'\s\)\\]+\.(?:jpg|jpeg|png|webp))"#,
+            in: html,
+            limit: 8
+        ))
 
-        var price: Double? = nil
+        let imageURL = imageCandidates
+            .map { normalizeImageURL(decodeHTMLEntities($0).replacingOccurrences(of: "\\/", with: "/")) }
+            .first(where: { isLikelyProductImage($0) }) ?? ""
+
+        // 扫描所有价格字段候选，过滤掉 "price":"0" / "price":"1" 等布尔/运费噪点
+        var priceCandidates: [Double] = []
         let ogPriceStr = extractMetaContent(propertyOrName: "product:price:amount", in: html)
         if let val = Double(ogPriceStr), val >= 1 && val <= 500_000 {
-            price = val
+            priceCandidates.append(val)
         }
-        if price == nil,
-           let priceStr = firstMatch(pattern: #""(?:jdPrice|lowPrice|price)"\s*:\s*"?(\d{1,6}(?:\.\d{1,2})?)"?"#, in: html),
-           let val = Double(priceStr), val >= 1 && val <= 500_000 {
-            price = val
+        let jsonPriceMatches = allMatches(
+            pattern: #""(?:salePrice|finalPrice|jdPrice|skuPrice|lowPrice|price)"\s*:\s*"?(\d{1,6}(?:\.\d{1,2})?)"?"#,
+            in: html,
+            limit: 24
+        )
+        for pStr in jsonPriceMatches {
+            if let val = Double(pStr), val >= 1 && val <= 500_000 {
+                priceCandidates.append(val)
+            }
         }
+        let chosenPrice = priceCandidates.first(where: { $0 >= 10 })
+            ?? priceCandidates.first(where: { $0 >= 5 })
 
-        return (rawTitle, imageURL, price)
+        return (rawTitle, imageURL, chosenPrice)
+    }
+
+    private static func isLikelyProductImage(_ url: String) -> Bool {
+        guard !url.isEmpty, url.hasPrefix("https://") else { return false }
+        let lower = url.lowercased()
+        let blacklist = ["sprite", "favicon", "avatar", "icon", "logo", "blank.", "loading", "1x1", "placeholder", "badge", "btn"]
+        return !blacklist.contains(where: { lower.contains($0) })
     }
 
     private static func extractMetaContent(propertyOrName key: String, in html: String) -> String {
@@ -464,6 +625,55 @@ enum ProductLinkCompareService {
             url = "https://" + url.dropFirst("http://".count)
         }
         return url.hasPrefix("https://") ? url : ""
+    }
+
+    /// 带平台 Referer 下载并下采样商品封面缩略图（<=420px JPEG）
+    static func downloadCoverThumbnail(
+        urlString: String,
+        platform: EcommercePlatform,
+        maxPixel: Int = 420
+    ) async -> Data? {
+        let normalized = normalizeImageURL(urlString)
+        guard !normalized.isEmpty, let url = URL(string: normalized) else { return nil }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        request.setValue(mobileUserAgent, forHTTPHeaderField: "User-Agent")
+        switch platform {
+        case .jd:
+            request.setValue("https://item.jd.com/", forHTTPHeaderField: "Referer")
+        case .taobao, .tmall:
+            request.setValue("https://item.taobao.com/", forHTTPHeaderField: "Referer")
+        case .pdd:
+            request.setValue("https://mobile.yangkeduo.com/", forHTTPHeaderField: "Referer")
+        default:
+            request.setValue("https://m.smzdm.com/", forHTTPHeaderField: "Referer")
+        }
+
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              data.count > 512 else {
+            return nil
+        }
+
+        return await Task.detached(priority: .userInitiated) { () -> Data? in
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: false
+            ]
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                return nil
+            }
+            #if canImport(UIKit)
+            return UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.78)
+            #else
+            return data
+            #endif
+        }.value
     }
 
     // MARK: - 4. 公开价格与好价查询
@@ -497,10 +707,10 @@ enum ProductLinkCompareService {
     private static func fetchPublicDealQuotes(
         keyword: String,
         anchorPrice: Double?
-    ) async -> [PlatformPriceQuote] {
+    ) async -> (quotes: [PlatformPriceQuote], fallbackImageURL: String) {
         guard let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "https://m.smzdm.com/search/?s=\(encoded)") else {
-            return []
+            return ([], "")
         }
 
         let config = URLSessionConfiguration.ephemeral
@@ -513,32 +723,61 @@ enum ProductLinkCompareService {
         guard let (data, response) = try? await URLSession(configuration: config).data(for: request),
               let http = response as? HTTPURLResponse,
               http.statusCode == 200 else {
-            return []
+            return ([], "")
         }
 
         let html = decodeHTML(data: data)
         if html.isEmpty || looksLikeVerificationPage(html) {
-            return []
+            return ([], "")
         }
 
-        // 从公开搜索卡片片段中提取标题 + 价格 + 平台名称
         let cardPattern = #"<li[^>]*class="[^"]*card-group-list[^"]*"[^>]*>(.*?)</li>"#
         var quotes: [PlatformPriceQuote] = []
+        var fallbackImageURL = ""
 
         if let regex = try? NSRegularExpression(pattern: cardPattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) {
             let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).prefix(12)
             for match in matches {
                 guard let range = Range(match.range(at: 1), in: html) else { continue }
-                let snippet = stripHTMLTags(String(html[range]))
-                guard let price = extractPrice(from: snippet) else { continue }
+                let rawCardHTML = String(html[range])
+
+                if fallbackImageURL.isEmpty {
+                    let imgCandidate = firstMatch(
+                        pattern: #"<img[^>]+(?:data-original|data-src|src)=["']((?:https?:)?//[^"']+)["']"#,
+                        in: rawCardHTML,
+                        options: [.caseInsensitive]
+                    ) ?? ""
+                    let normalized = normalizeImageURL(imgCandidate)
+                    if isLikelyProductImage(normalized) {
+                        fallbackImageURL = normalized
+                    }
+                }
+
+                // 优先读取 SMZDM 专用价格节点（.z-highlight / .card-price / .price），避开“1元券/满99减5”
+                let priceElementText = firstMatch(
+                    pattern: #"class="[^"]*(?:z-highlight|card-price|feed-block-price|price)[^"]*"[^>]*>(.*?)</"#,
+                    in: rawCardHTML,
+                    options: [.caseInsensitive, .dotMatchesLineSeparators]
+                ).map { stripHTMLTags($0) }
+
+                let snippet = stripHTMLTags(rawCardHTML)
+                let priceFromNode = priceElementText.flatMap { extractPrice(from: $0, allowSmallSingleDigit: false) }
+                guard let price = priceFromNode ?? extractPrice(from: snippet, allowSmallSingleDigit: false) else {
+                    continue
+                }
+
+                // 排除明显是券额/配件的个位数噪点
+                if price < 10 && (anchorPrice ?? 100) >= 25 {
+                    continue
+                }
                 if let anchor = anchorPrice, anchor > 0 {
-                    // 过滤掉明显是配件/定金/保护壳的超低价噪点
                     if price < anchor * 0.25 || price > anchor * 2.5 {
                         continue
                     }
                 }
+
                 let detectedPlatform = EcommercePlatform.detect(from: snippet)
-                let link = firstMatch(pattern: #"href="(https?://[^"]+)""#, in: String(html[range])) ?? ""
+                let link = firstMatch(pattern: #"href="(https?://[^"]+)""#, in: rawCardHTML) ?? ""
                 let shortTitle = snippet.components(separatedBy: .whitespacesAndNewlines)
                     .filter { !$0.isEmpty }
                     .prefix(6)
@@ -552,7 +791,7 @@ enum ProductLinkCompareService {
             }
         }
 
-        return deduplicateQuotes(quotes)
+        return (deduplicateQuotes(quotes), fallbackImageURL)
     }
 
     private static func deduplicateQuotes(_ quotes: [PlatformPriceQuote]) -> [PlatformPriceQuote] {
@@ -667,5 +906,22 @@ enum ProductLinkCompareService {
             return nil
         }
         return String(text[range])
+    }
+
+    private static func allMatches(
+        pattern: String,
+        in text: String,
+        options: NSRegularExpression.Options = [.caseInsensitive],
+        limit: Int = 12
+    ) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return [] }
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).prefix(limit)
+        return matches.compactMap { match in
+            guard match.numberOfRanges >= 2,
+                  let range = Range(match.range(at: 1), in: text) else {
+                return nil
+            }
+            return String(text[range])
+        }
     }
 }

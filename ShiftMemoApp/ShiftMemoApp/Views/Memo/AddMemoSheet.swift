@@ -1,7 +1,11 @@
 import SwiftUI
 import SwiftData
+import PhotosUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
-/// 极速录入 / 编辑电影与游戏灵感弹窗
+/// 录入 / 编辑电影与游戏灵感弹窗（支持免费公开库与可选 DeepSeek API 自动匹配封面、年份、导演/开发商与简介）
 struct AddMemoSheet: View {
     var editingItem: MediaMemoItem? = nil
 
@@ -16,14 +20,23 @@ struct AddMemoSheet: View {
     @State private var tagsText: String = ""
     @State private var isPinned: Bool = false
 
+    @State private var coverImageURL: String = ""
+    @State private var customCoverData: Data? = nil
+    @State private var releaseYear: String = ""
+    @State private var ratingText: String = ""
+    @State private var creatorCredit: String = ""
+    @State private var summaryText: String = ""
+    @State private var selectedPhotoItem: PhotosPickerItem?
+
+    @State private var isMatchingMetadata: Bool = false
+    @State private var matchStatusText: String?
+
     @FocusState private var isTitleFocused: Bool
 
     private var suggestedPlatforms: [String] {
         switch kind {
-        case .movie:
-            return ["影院", "Apple TV", "Netflix", "B站", "投影仪"]
-        case .game:
-            return ["PS5", "Switch", "Steam", "Steam Deck", "手机"]
+        case .movie: return ["影院", "Apple TV", "Netflix", "B站", "投影仪"]
+        case .game: return ["PS5", "Switch", "Steam", "Steam Deck", "手机"]
         }
     }
 
@@ -33,15 +46,41 @@ struct AddMemoSheet: View {
                 Section("我想看 / 想玩") {
                     Picker("类型", selection: $kind) {
                         ForEach(MediaKind.allCases) { mediaKind in
-                            Label(mediaKind.rawValue, systemImage: mediaKind.systemImage)
-                                .tag(mediaKind)
+                            Label(mediaKind.rawValue, systemImage: mediaKind.systemImage).tag(mediaKind)
                         }
                     }
                     .pickerStyle(.segmented)
 
-                    TextField(kind == .movie ? "电影或剧集名称（如：奥本海默）" : "游戏名称（如：塞尔达传说）", text: $title)
+                    TextField(kind == .movie ? "电影或剧集名称（如：奥本海默）" : "游戏名称（如：黑神话悟空）", text: $title)
                         .focused($isTitleFocused)
-                        .submitLabel(.next)
+                        .submitLabel(.search)
+                        .onSubmit {
+                            Task { await runAutoMatch() }
+                        }
+
+                    Button {
+                        Task { await runAutoMatch() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isMatchingMetadata {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "photo.badge.plus")
+                            }
+                            Text(isMatchingMetadata ? "正在自动匹配封面与资料" : "自动匹配封面与资料")
+                            Spacer()
+                            Text(DeepSeekKeychainStore.hasAPIKey ? "公开库+DeepSeek" : "免费公开库")
+                                .font(.caption2)
+                                .foregroundStyle(AppTheme.textMuted)
+                        }
+                    }
+                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isMatchingMetadata)
+
+                    if let matchStatusText {
+                        Text(matchStatusText)
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.positive)
+                    }
 
                     if editingItem != nil {
                         Picker("状态", selection: $status) {
@@ -51,6 +90,54 @@ struct AddMemoSheet: View {
                         }
                         .pickerStyle(.segmented)
                     }
+                }
+
+                Section("封面与资料预览") {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(AppTheme.raised)
+                            #if canImport(UIKit)
+                            if let customCoverData, let uiImg = UIImage(data: customCoverData) {
+                                Image(uiImage: uiImg).resizable().aspectRatio(contentMode: .fill)
+                            } else if !coverImageURL.isEmpty, let url = URL(string: coverImageURL) {
+                                AsyncImage(url: url) { phase in
+                                    if case .success(let img) = phase {
+                                        img.resizable().aspectRatio(contentMode: .fill)
+                                    } else {
+                                        Image(systemName: kind.systemImage).foregroundStyle(AppTheme.textMuted)
+                                    }
+                                }
+                            } else {
+                                Image(systemName: kind.systemImage).foregroundStyle(AppTheme.textMuted)
+                            }
+                            #endif
+                        }
+                        .frame(width: 62, height: 84)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            if !releaseYear.isEmpty || !ratingText.isEmpty || !creatorCredit.isEmpty {
+                                Text([releaseYear, ratingText, creatorCredit].filter { !$0.isEmpty }.joined(separator: " · "))
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(AppTheme.textPrimary)
+                            }
+                            if !summaryText.isEmpty {
+                                Text(summaryText)
+                                    .font(.caption2)
+                                    .foregroundStyle(AppTheme.textSecondary)
+                                    .lineLimit(3)
+                            }
+                            PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                                Label("手动更换封面图片", systemImage: "photo")
+                                    .font(.caption)
+                            }
+                        }
+                    }
+
+                    TextField("年份（如：2024）", text: $releaseYear)
+                    TextField(kind == .movie ? "导演 / 主创" : "开发商 / 发行商", text: $creatorCredit)
+                    TextField("评分（如：豆瓣 8.5 / MC 88）", text: $ratingText)
+                    TextField("简介（可选）", text: $summaryText, axis: .vertical).lineLimit(2...4)
                 }
 
                 Section("心动原因（防遗忘备注）") {
@@ -65,18 +152,13 @@ struct AddMemoSheet: View {
                         HStack(spacing: 8) {
                             ForEach(suggestedPlatforms, id: \.self) { option in
                                 let selected = platform == option
-                                Button(option) {
-                                    platform = option
-                                }
-                                .font(.caption.weight(.medium))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(
-                                    RoundedRectangle(cornerRadius: AppTheme.tagRadius, style: .continuous)
-                                        .fill(selected ? AppTheme.accentFill : AppTheme.raised)
-                                )
-                                .foregroundStyle(selected ? AppTheme.onAccent : AppTheme.textPrimary)
-                                .buttonStyle(.plain)
+                                Button(option) { platform = option }
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(RoundedRectangle(cornerRadius: AppTheme.tagRadius, style: .continuous).fill(selected ? AppTheme.accentFill : AppTheme.raised))
+                                    .foregroundStyle(selected ? AppTheme.onAccent : AppTheme.textPrimary)
+                                    .buttonStyle(.plain)
                             }
                         }
                         .padding(.vertical, 4)
@@ -91,15 +173,23 @@ struct AddMemoSheet: View {
             .navigationTitle(editingItem == nil ? "记一条备忘" : "编辑影游备忘")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        saveItem()
+                    Button("保存") { saveItem() }
+                        .fontWeight(.semibold)
+                        .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onChange(of: selectedPhotoItem) { _, newItem in
+                guard let newItem else { return }
+                Task {
+                    if let data = try? await newItem.loadTransferable(type: Data.self) {
+                        #if canImport(UIKit)
+                        customCoverData = UIImage(data: data)?.jpegData(compressionQuality: 0.78) ?? data
+                        #else
+                        customCoverData = data
+                        #endif
                     }
-                    .fontWeight(.semibold)
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .onAppear {
@@ -111,12 +201,45 @@ struct AddMemoSheet: View {
                     reasonNote = editingItem.reasonNote
                     tagsText = editingItem.tags.joined(separator: " ")
                     isPinned = editingItem.isPinned
+                    coverImageURL = editingItem.coverImageURL
+                    customCoverData = editingItem.customCoverData
+                    releaseYear = editingItem.releaseYear
+                    ratingText = editingItem.ratingText
+                    creatorCredit = editingItem.creatorCredit
+                    summaryText = editingItem.summaryText
                 } else {
                     isTitleFocused = true
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
+    }
+
+    private func runAutoMatch() async {
+        let query = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        isMatchingMetadata = true
+        matchStatusText = nil
+        defer { isMatchingMetadata = false }
+
+        guard let matched = await MediaMetadataService.autoMatch(title: query, kind: kind) else {
+            matchStatusText = "暂未找到公开匹配条目，可手动填写或选封面图"
+            return
+        }
+
+        if !matched.coverImageURL.isEmpty { coverImageURL = matched.coverImageURL }
+        if let data = matched.coverImageData { customCoverData = data }
+        if !matched.releaseYear.isEmpty { releaseYear = matched.releaseYear }
+        if !matched.ratingText.isEmpty { ratingText = matched.ratingText }
+        if !matched.creatorCredit.isEmpty { creatorCredit = matched.creatorCredit }
+        if !matched.summaryText.isEmpty { summaryText = matched.summaryText }
+        if platform.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matched.suggestedPlatform.isEmpty {
+            platform = matched.suggestedPlatform
+        }
+        if tagsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matched.suggestedTags.isEmpty {
+            tagsText = matched.suggestedTags.joined(separator: " ")
+        }
+        matchStatusText = "已匹配：\(matched.canonicalTitle)（来源：\(matched.sourceNote)）"
     }
 
     private func saveItem() {
@@ -138,17 +261,28 @@ struct AddMemoSheet: View {
             editingItem.reasonNote = trimmedReason
             editingItem.tags = parsedTags
             editingItem.isPinned = isPinned
+            editingItem.coverImageURL = coverImageURL
+            editingItem.customCoverData = customCoverData
+            editingItem.releaseYear = releaseYear
+            editingItem.ratingText = ratingText
+            editingItem.creatorCredit = creatorCredit
+            editingItem.summaryText = summaryText
         } else {
-            let item = MediaMemoItem(
+            modelContext.insert(MediaMemoItem(
                 title: trimmedTitle,
                 kind: kind,
                 status: .wishlist,
                 platform: trimmedPlatform,
                 reasonNote: trimmedReason,
                 tags: parsedTags,
-                isPinned: isPinned
-            )
-            modelContext.insert(item)
+                isPinned: isPinned,
+                coverImageURL: coverImageURL,
+                customCoverData: customCoverData,
+                releaseYear: releaseYear,
+                ratingText: ratingText,
+                creatorCredit: creatorCredit,
+                summaryText: summaryText
+            ))
         }
         dismiss()
     }
