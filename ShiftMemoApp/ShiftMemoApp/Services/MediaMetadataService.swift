@@ -252,8 +252,10 @@ enum MediaMetadataService {
     }
 
     private static func searchITunesAppGame(term: String) async -> MatchedMediaMetadata? {
-        await queryITunes(term: term, media: "software", entity: "software", country: "cn")
-            ?? await queryITunes(term: term, media: "software", entity: "software", country: "us")
+        if let cn = await queryITunes(term: term, media: "software", entity: "software", country: "cn") {
+            return cn
+        }
+        return await queryITunes(term: term, media: "software", entity: "software", country: "us")
     }
 
     private static func queryITunes(term: String, media: String, entity: String?, country: String) async -> MatchedMediaMetadata? {
