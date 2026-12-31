@@ -148,7 +148,7 @@ final class TileCoverImageStore {
         }.value
     }
 
-    private static func extractDominantColor(from cgImage: CGImage) -> Color? {
+    nonisolated private static func extractDominantColor(from cgImage: CGImage) -> Color? {
         let sampleSize = 8
         var pixels = [UInt8](repeating: 0, count: sampleSize * sampleSize * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
