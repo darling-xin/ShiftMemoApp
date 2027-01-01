@@ -275,7 +275,170 @@ final class CountdownEvent {
     }
 }
 
-// MARK: - 3. 想买清单（预计价格统计 + 分组）
+// MARK: - 3. 想买清单（电商链接导入 · 历史低价 · 跨平台比价 · Folia 收藏磁贴）
+
+enum EcommercePlatform: String, Codable, CaseIterable, Identifiable {
+    case jd = "京东"
+    case taobao = "淘宝"
+    case tmall = "天猫"
+    case pdd = "拼多多"
+    case apple = "Apple"
+    case other = "网购链接"
+    case manual = "心愿单"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .jd: return "京东"
+        case .taobao: return "淘宝"
+        case .tmall: return "天猫"
+        case .pdd: return "拼多多"
+        case .apple: return "Apple"
+        case .other: return "网购"
+        case .manual: return "心愿"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .jd: return "shippingbox.fill"
+        case .taobao: return "bag.fill"
+        case .tmall: return "crown.fill"
+        case .pdd: return "tag.fill"
+        case .apple: return "apple.logo"
+        case .other: return "link"
+        case .manual: return "sparkles"
+        }
+    }
+
+    var brandColor: Color {
+        switch self {
+        case .jd: return Color(red: 0.882, green: 0.145, blue: 0.106)     // #E1251B
+        case .taobao: return Color(red: 1.000, green: 0.314, blue: 0.000) // #FF5000
+        case .tmall: return Color(red: 0.898, green: 0.000, blue: 0.216)  // #E50037
+        case .pdd: return Color(red: 0.878, green: 0.180, blue: 0.141)    // #E02E24
+        case .apple: return Color(red: 0.200, green: 0.200, blue: 0.220)
+        case .other: return Color(red: 0.031, green: 0.569, blue: 0.698)
+        case .manual: return AppTheme.accent
+        }
+    }
+
+    static func resolve(_ raw: String) -> EcommercePlatform {
+        if let exact = EcommercePlatform(rawValue: raw) { return exact }
+        let lower = raw.lowercased()
+        if lower.contains("jd") || raw.contains("京东") { return .jd }
+        if lower.contains("tmall") || raw.contains("天猫") { return .tmall }
+        if lower.contains("taobao") || raw.contains("淘宝") { return .taobao }
+        if lower.contains("pdd") || lower.contains("yangkeduo") || raw.contains("拼多多") { return .pdd }
+        if lower.contains("apple") || raw.contains("苹果") { return .apple }
+        if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .other }
+        return .manual
+    }
+
+    static func detect(from urlOrText: String) -> EcommercePlatform {
+        let lower = urlOrText.lowercased()
+        if lower.contains("jd.com") || lower.contains("3.cn") || lower.contains("jd.hk")
+            || lower.contains("京口令") || urlOrText.contains("【京东】") || urlOrText.contains("京东") {
+            return .jd
+        }
+        if lower.contains("tmall.com") || lower.contains("tmall.hk") || urlOrText.contains("【天猫】") || urlOrText.contains("天猫") {
+            return .tmall
+        }
+        if lower.contains("taobao.com") || lower.contains("m.tb.cn") || lower.contains("tb.cn")
+            || lower.contains("e.tb.cn") || urlOrText.contains("【淘宝】") || urlOrText.contains("淘宝") {
+            return .taobao
+        }
+        if lower.contains("yangkeduo.com") || lower.contains("pinduoduo.com") || lower.contains("pdd.com")
+            || urlOrText.contains("拼多多") {
+            return .pdd
+        }
+        if lower.contains("apple.com") {
+            return .apple
+        }
+        if lower.contains("http://") || lower.contains("https://") {
+            return .other
+        }
+        return .manual
+    }
+
+    func searchURL(for query: String) -> URL? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            return nil
+        }
+        switch self {
+        case .jd:
+            return URL(string: "https://so.m.jd.com/ware/search.action?keyword=\(encoded)")
+        case .taobao, .tmall:
+            return URL(string: "https://s.m.taobao.com/h5?q=\(encoded)")
+        case .pdd:
+            return URL(string: "https://mobile.yangkeduo.com/search_result.html?search_key=\(encoded)")
+        case .apple:
+            return URL(string: "https://www.apple.com.cn/search/\(encoded)")
+        case .other, .manual:
+            return URL(string: "https://m.smzdm.com/search/?s=\(encoded)")
+        }
+    }
+}
+
+struct WishPricePoint: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var date: Date
+    var price: Double
+    var tag: String = "记录"
+}
+
+struct PlatformPriceQuote: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var platformRaw: String
+    var price: Double
+    var title: String
+    var url: String = ""
+
+    var platform: EcommercePlatform {
+        EcommercePlatform.resolve(platformRaw)
+    }
+}
+
+enum WishPriceVerdict: Equatable {
+    case historicalLow
+    case targetReached
+    case nearLow
+    case waitPromo
+    case tracking
+
+    var label: String {
+        switch self {
+        case .historicalLow: return "史低好价"
+        case .targetReached: return "达目标价"
+        case .nearLow: return "接近史低"
+        case .waitPromo: return "建议观望"
+        case .tracking: return "比价中"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .historicalLow: return "flame.fill"
+        case .targetReached: return "target"
+        case .nearLow: return "sparkles"
+        case .waitPromo: return "clock.fill"
+        case .tracking: return "chart.line.uptrend.xyaxis"
+        }
+    }
+
+    var badgeColor: Color {
+        switch self {
+        case .historicalLow: return Color(red: 0.063, green: 0.639, blue: 0.396) // #10A365
+        case .targetReached: return Color(red: 0.008, green: 0.518, blue: 0.780) // #0284C7
+        case .nearLow: return Color(red: 0.910, green: 0.416, blue: 0.063)       // #E86A10
+        case .waitPromo: return Color(red: 0.863, green: 0.149, blue: 0.149)     // #DC2626
+        case .tracking: return Color(red: 0.45, green: 0.47, blue: 0.52)
+        }
+    }
+}
 
 @Model
 final class WishBuyItem {
@@ -288,6 +451,22 @@ final class WishBuyItem {
     var createdAt: Date
     var purchasedAt: Date?
 
+    // SwiftData 轻量迁移安全：所有新增字段均提供默认值或可选类型
+    var sourceURL: String = ""
+    var canonicalURL: String = ""
+    var platformRaw: String = ""
+    var productSKU: String = ""
+    var coverImageURL: String = ""
+    var customCoverData: Data? = nil
+    var historicalLowPrice: Double? = nil
+    var historicalLowNote: String = ""
+    var targetPrice: Double? = nil
+    var priceHistoryJSON: String = ""
+    var platformQuotesJSON: String = ""
+    var isFavoriteTile: Bool = true
+    var tileTintHex: String = ""
+    var lastPriceCheckAt: Date? = nil
+
     static let defaultGroups: [String] = ["数码外设", "居家生活", "服饰鞋包", "游戏周边", "其他"]
 
     init(
@@ -298,7 +477,21 @@ final class WishBuyItem {
         isPurchased: Bool = false,
         note: String = "",
         createdAt: Date = .now,
-        purchasedAt: Date? = nil
+        purchasedAt: Date? = nil,
+        sourceURL: String = "",
+        canonicalURL: String = "",
+        platformRaw: String = "",
+        productSKU: String = "",
+        coverImageURL: String = "",
+        customCoverData: Data? = nil,
+        historicalLowPrice: Double? = nil,
+        historicalLowNote: String = "",
+        targetPrice: Double? = nil,
+        priceHistoryJSON: String = "",
+        platformQuotesJSON: String = "",
+        isFavoriteTile: Bool = true,
+        tileTintHex: String = "",
+        lastPriceCheckAt: Date? = nil
     ) {
         self.id = id
         self.name = name
@@ -308,6 +501,134 @@ final class WishBuyItem {
         self.note = note
         self.createdAt = createdAt
         self.purchasedAt = purchasedAt
+        self.sourceURL = sourceURL
+        self.canonicalURL = canonicalURL
+        self.platformRaw = platformRaw
+        self.productSKU = productSKU
+        self.coverImageURL = coverImageURL
+        self.customCoverData = customCoverData
+        self.historicalLowPrice = historicalLowPrice
+        self.historicalLowNote = historicalLowNote
+        self.targetPrice = targetPrice
+        self.priceHistoryJSON = priceHistoryJSON
+        self.platformQuotesJSON = platformQuotesJSON
+        self.isFavoriteTile = isFavoriteTile
+        self.tileTintHex = tileTintHex
+        self.lastPriceCheckAt = lastPriceCheckAt
+    }
+
+    var platform: EcommercePlatform {
+        get {
+            if !platformRaw.isEmpty {
+                return EcommercePlatform.resolve(platformRaw)
+            }
+            if !canonicalURL.isEmpty {
+                return EcommercePlatform.detect(from: canonicalURL)
+            }
+            if !sourceURL.isEmpty {
+                return EcommercePlatform.detect(from: sourceURL)
+            }
+            return .manual
+        }
+        set {
+            platformRaw = newValue.rawValue
+        }
+    }
+
+    var preferredLinkURL: URL? {
+        let candidate = canonicalURL.isEmpty ? sourceURL : canonicalURL
+        guard !candidate.isEmpty else { return nil }
+        return URL(string: candidate)
+    }
+
+    var priceHistory: [WishPricePoint] {
+        get {
+            guard !priceHistoryJSON.isEmpty,
+                  let data = priceHistoryJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([WishPricePoint].self, from: data) else {
+                return []
+            }
+            return decoded.sorted { $0.date < $1.date }
+        }
+        set {
+            let sorted = newValue.sorted { $0.date < $1.date }
+            if let data = try? JSONEncoder().encode(sorted),
+               let json = String(data: data, encoding: .utf8) {
+                priceHistoryJSON = json
+            }
+        }
+    }
+
+    var platformQuotes: [PlatformPriceQuote] {
+        get {
+            guard !platformQuotesJSON.isEmpty,
+                  let data = platformQuotesJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([PlatformPriceQuote].self, from: data) else {
+                return []
+            }
+            return decoded.sorted { $0.price < $1.price }
+        }
+        set {
+            let sorted = newValue.sorted { $0.price < $1.price }
+            if let data = try? JSONEncoder().encode(sorted),
+               let json = String(data: data, encoding: .utf8) {
+                platformQuotesJSON = json
+            }
+        }
+    }
+
+    var effectiveHistoricalLow: Double? {
+        var candidates: [Double] = []
+        if let low = historicalLowPrice, low > 0 {
+            candidates.append(low)
+        }
+        for pt in priceHistory where pt.price > 0 {
+            candidates.append(pt.price)
+        }
+        for quote in platformQuotes where quote.price > 0 {
+            candidates.append(quote.price)
+        }
+        return candidates.min()
+    }
+
+    var diffFromHistoricalLow: Double? {
+        guard let low = effectiveHistoricalLow, low > 0, estimatedPrice > 0 else { return nil }
+        return estimatedPrice - low
+    }
+
+    var priceVerdict: WishPriceVerdict {
+        guard estimatedPrice > 0 else { return .tracking }
+        if let target = targetPrice, target > 0, estimatedPrice <= target {
+            return .targetReached
+        }
+        guard let low = effectiveHistoricalLow, low > 0 else { return .tracking }
+        if estimatedPrice <= low * 1.005 {
+            return .historicalLow
+        }
+        if estimatedPrice <= low * 1.12 {
+            return .nearLow
+        }
+        return .waitPromo
+    }
+
+    func recordPriceSnapshot(_ price: Double, tag: String = "记录", date: Date = .now) {
+        guard price > 0 else { return }
+        var history = priceHistory
+        let cal = Calendar.current
+        if let existingIdx = history.lastIndex(where: { cal.isDate($0.date, inSameDayAs: date) && $0.tag == tag }) {
+            history[existingIdx].price = price
+            history[existingIdx].date = date
+        } else {
+            history.append(WishPricePoint(date: date, price: price, tag: tag))
+        }
+        priceHistory = history
+        if let curLow = historicalLowPrice {
+            if price < curLow {
+                historicalLowPrice = price
+            }
+        } else if history.count >= 2 || tag == "史低" || tag == "好价参考" {
+            historicalLowPrice = history.map(\.price).min()
+        }
     }
 }
 

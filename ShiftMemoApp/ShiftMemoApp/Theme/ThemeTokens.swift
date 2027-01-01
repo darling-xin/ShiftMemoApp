@@ -4,7 +4,15 @@ import Observation
 import UIKit
 #endif
 
-/// 多套明亮鲜艳主题配色方案（默认：元气珊瑚；兼顾 WCAG >= 4.5:1 对比度与 unslop 中性表面呼吸感）
+/// 桌面背景风格（默认：柔和流体毛玻璃；可切回静谧手账纸）
+enum DeskBackdropStyle: String, CaseIterable, Identifiable {
+    case liquidFrosted = "流体毛玻璃"
+    case calmPaper = "静谧手账纸"
+
+    var id: String { rawValue }
+}
+
+/// 6 套主题强调色方案（表面锚定 unslop 暖调手账纸/深炭黑桌垫中性色阶，仅以克制强调色区分主题个性）
 enum ThemePalette: String, CaseIterable, Identifiable {
     case coral
     case sky
@@ -29,23 +37,23 @@ enum ThemePalette: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .coral: return "暖阳西柚红"
-        case .sky: return "通透电光蓝"
-        case .mint: return "鲜亮春芽绿"
-        case .sunburst: return "向日葵明黄"
-        case .berry: return "鲜果树莓粉"
-        case .ink: return "沉静石板灰"
+        case .sky: return "通透钴海蓝"
+        case .mint: return "沉静春芽绿"
+        case .sunburst: return "温暖琥珀金"
+        case .berry: return "克制莓果红"
+        case .ink: return "静谧石板蓝"
         }
     }
 
-    /// 主题选择器圆点展示色（高饱和代表色）
+    /// 主题选择器圆点展示色
     var swatchColor: Color {
         switch self {
-        case .coral: return Color(red: 1.000, green: 0.353, blue: 0.235)     // #FF5A3C
-        case .sky: return Color(red: 0.043, green: 0.478, blue: 1.000)       // #0B7AFF
-        case .mint: return Color(red: 0.000, green: 0.722, blue: 0.486)      // #00B87C
-        case .sunburst: return Color(red: 1.000, green: 0.718, blue: 0.012)  // #FFB703
-        case .berry: return Color(red: 0.957, green: 0.173, blue: 0.478)     // #F42C7A
-        case .ink: return Color(red: 0.118, green: 0.306, blue: 0.475)       // #1E4E79
+        case .coral: return Color(red: 0.808, green: 0.251, blue: 0.165)     // #CE402A
+        case .sky: return Color(red: 0.086, green: 0.424, blue: 0.808)       // #166CCE
+        case .mint: return Color(red: 0.055, green: 0.510, blue: 0.369)      // #0E825E
+        case .sunburst: return Color(red: 0.859, green: 0.576, blue: 0.055)  // #DB930E
+        case .berry: return Color(red: 0.761, green: 0.165, blue: 0.412)     // #C22A69
+        case .ink: return Color(red: 0.173, green: 0.310, blue: 0.451)       // #2C4F73
         }
     }
 
@@ -65,79 +73,96 @@ enum ThemePalette: String, CaseIterable, Identifiable {
         let onHero: RGBA
     }
 
+    // unslop Warm Analog Desk 中性色阶（浅色：#F7F4EE / #FDFBF7 / #EFE9DF）
+    private static let warmLightBg: RGBA = (0.969, 0.957, 0.933, 1.0)            // #F7F4EE
+    private static let warmLightCard: RGBA = (0.992, 0.984, 0.969, 1.0)          // #FDFBF7
+    private static let warmLightRaised: RGBA = (0.937, 0.914, 0.875, 1.0)        // #EFE9DF
+    private static let warmLightTextPrimary: RGBA = (0.122, 0.106, 0.086, 1.0)   // #1F1B16
+    private static let warmLightTextSecondary: RGBA = (0.369, 0.333, 0.290, 1.0) // #5E554A
+    private static let warmLightTextMuted: RGBA = (0.482, 0.447, 0.400, 1.0)     // #7B7266
+
+    // unslop Warm Analog Desk 深色中性色阶（深色：#161513 / #1C1A18 / #262421）
+    private static let warmDarkBg: RGBA = (0.086, 0.082, 0.075, 1.0)             // #161513
+    private static let warmDarkCard: RGBA = (0.110, 0.102, 0.094, 1.0)           // #1C1A18
+    private static let warmDarkRaised: RGBA = (0.149, 0.141, 0.129, 1.0)         // #262421
+    private static let warmDarkTextPrimary: RGBA = (0.937, 0.914, 0.871, 1.0)    // #EFE9DE
+    private static let warmDarkTextSecondary: RGBA = (0.667, 0.639, 0.596, 1.0)  // #AAA398
+    private static let warmDarkTextMuted: RGBA = (0.541, 0.518, 0.478, 1.0)      // #8A847A
+
     var lightTokens: ModeTokens {
         switch self {
         case .coral:
             return ModeTokens(
-                bg: (1.000, 0.969, 0.961, 1.0),          // #FFF7F5
-                card: (1.000, 1.000, 1.000, 1.0),        // #FFFFFF
-                raised: (1.000, 0.929, 0.910, 1.0),      // #FFEDE8
-                textPrimary: (0.122, 0.078, 0.071, 1.0), // #1F1412
-                textSecondary: (0.361, 0.278, 0.259, 1.0), // #5C4742
-                textMuted: (0.490, 0.396, 0.373, 1.0),   // #7D655F
-                accent: (0.831, 0.208, 0.110, 1.0),      // #D4351C
-                accentFill: (0.831, 0.208, 0.110, 1.0),  // #D4351C
-                onAccent: (1.000, 1.000, 1.000, 1.0),    // #FFFFFF
-                heroSurface: (0.831, 0.208, 0.110, 1.0), // #D4351C
-                onHero: (1.000, 1.000, 1.000, 1.0)       // #FFFFFF
+                bg: Self.warmLightBg,
+                card: Self.warmLightCard,
+                raised: Self.warmLightRaised,
+                textPrimary: Self.warmLightTextPrimary,
+                textSecondary: Self.warmLightTextSecondary,
+                textMuted: Self.warmLightTextMuted,
+                accent: (0.761, 0.220, 0.141, 1.0),      // #C23824 (>=5.2:1 on #FDFBF7)
+                accentFill: (0.792, 0.243, 0.157, 1.0),  // #CA3E28
+                onAccent: (1.000, 0.992, 0.980, 1.0),
+                heroSurface: (0.776, 0.235, 0.153, 1.0),
+                onHero: (1.000, 0.992, 0.980, 1.0)
             )
         case .sky:
             return ModeTokens(
-                bg: (0.953, 0.973, 1.000, 1.0),          // #F3F8FF
-                card: (1.000, 1.000, 1.000, 1.0),        // #FFFFFF
-                raised: (0.898, 0.941, 1.000, 1.0),      // #E5F0FF
-                textPrimary: (0.059, 0.102, 0.165, 1.0), // #0F1A2A
-                textSecondary: (0.275, 0.337, 0.431, 1.0), // #46566E
-                textMuted: (0.392, 0.459, 0.561, 1.0),   // #64758F
-                accent: (0.000, 0.384, 0.878, 1.0),      // #0062E0
-                accentFill: (0.000, 0.384, 0.878, 1.0),  // #0062E0
-                onAccent: (1.000, 1.000, 1.000, 1.0),    // #FFFFFF
-                heroSurface: (0.000, 0.384, 0.878, 1.0), // #0062E0
-                onHero: (1.000, 1.000, 1.000, 1.0)       // #FFFFFF
+                bg: Self.warmLightBg,
+                card: Self.warmLightCard,
+                raised: Self.warmLightRaised,
+                textPrimary: Self.warmLightTextPrimary,
+                textSecondary: Self.warmLightTextSecondary,
+                textMuted: Self.warmLightTextMuted,
+                accent: (0.063, 0.369, 0.722, 1.0),      // #105EB8
+                accentFill: (0.075, 0.396, 0.761, 1.0),  // #1365C2
+                onAccent: (1.000, 1.000, 1.000, 1.0),
+                heroSurface: (0.075, 0.396, 0.761, 1.0),
+                onHero: (1.000, 1.000, 1.000, 1.0)
             )
         case .mint:
             return ModeTokens(
-                bg: (0.949, 0.988, 0.969, 1.0),          // #F2FCF7
-                card: (1.000, 1.000, 1.000, 1.0),        // #FFFFFF
-                raised: (0.882, 0.969, 0.925, 1.0),      // #E1F7EC
-                textPrimary: (0.055, 0.129, 0.098, 1.0), // #0E2119
-                textSecondary: (0.259, 0.369, 0.322, 1.0), // #425E52
-                textMuted: (0.373, 0.490, 0.439, 1.0),   // #5F7D70
-                accent: (0.000, 0.498, 0.329, 1.0),      // #007F54
-                accentFill: (0.000, 0.498, 0.329, 1.0),  // #007F54
-                onAccent: (1.000, 1.000, 1.000, 1.0),    // #FFFFFF
-                heroSurface: (0.000, 0.498, 0.329, 1.0), // #007F54
-                onHero: (1.000, 1.000, 1.000, 1.0)       // #FFFFFF
+                bg: Self.warmLightBg,
+                card: Self.warmLightCard,
+                raised: Self.warmLightRaised,
+                textPrimary: Self.warmLightTextPrimary,
+                textSecondary: Self.warmLightTextSecondary,
+                textMuted: Self.warmLightTextMuted,
+                accent: (0.039, 0.451, 0.322, 1.0),      // #0A7352
+                accentFill: (0.047, 0.482, 0.345, 1.0),  // #0C7B58
+                onAccent: (1.000, 1.000, 1.000, 1.0),
+                heroSurface: (0.047, 0.482, 0.345, 1.0),
+                onHero: (1.000, 1.000, 1.000, 1.0)
             )
         case .sunburst:
             return ModeTokens(
-                bg: (1.000, 0.992, 0.949, 1.0),          // #FFFDF2
-                card: (1.000, 1.000, 1.000, 1.0),        // #FFFFFF
-                raised: (0.996, 0.953, 0.780, 1.0),      // #FEF3C7
-                textPrimary: (0.129, 0.098, 0.035, 1.0), // #211909
-                textSecondary: (0.369, 0.314, 0.208, 1.0), // #5E5035
-                textMuted: (0.490, 0.427, 0.306, 1.0),   // #7D6D4E
-                accent: (0.698, 0.314, 0.000, 1.0),      // #B25000
-                accentFill: (1.000, 0.718, 0.012, 1.0),  // #FFB703
+                bg: Self.warmLightBg,
+                card: Self.warmLightCard,
+                raised: Self.warmLightRaised,
+                textPrimary: Self.warmLightTextPrimary,
+                textSecondary: Self.warmLightTextSecondary,
+                textMuted: Self.warmLightTextMuted,
+                accent: (0.643, 0.361, 0.020, 1.0),      // #A45C05
+                accentFill: (0.910, 0.647, 0.078, 1.0),  // #E8A514
                 onAccent: (0.122, 0.082, 0.000, 1.0),    // #1F1500
-                heroSurface: (1.000, 0.718, 0.012, 1.0), // #FFB703
-                onHero: (0.122, 0.082, 0.000, 1.0)       // #1F1500
+                heroSurface: (0.910, 0.647, 0.078, 1.0),
+                onHero: (0.122, 0.082, 0.000, 1.0)
             )
         case .berry:
             return ModeTokens(
-                bg: (1.000, 0.961, 0.976, 1.0),          // #FFF5F9
-                card: (1.000, 1.000, 1.000, 1.0),        // #FFFFFF
-                raised: (0.992, 0.902, 0.941, 1.0),      // #FDE6F0
-                textPrimary: (0.141, 0.067, 0.102, 1.0), // #24111A
-                textSecondary: (0.380, 0.267, 0.322, 1.0), // #614452
-                textMuted: (0.510, 0.384, 0.443, 1.0),   // #826271
-                accent: (0.812, 0.106, 0.388, 1.0),      // #CF1B63
-                accentFill: (0.812, 0.106, 0.388, 1.0),  // #CF1B63
-                onAccent: (1.000, 1.000, 1.000, 1.0),    // #FFFFFF
-                heroSurface: (0.812, 0.106, 0.388, 1.0), // #CF1B63
-                onHero: (1.000, 1.000, 1.000, 1.0)       // #FFFFFF
+                bg: Self.warmLightBg,
+                card: Self.warmLightCard,
+                raised: Self.warmLightRaised,
+                textPrimary: Self.warmLightTextPrimary,
+                textSecondary: Self.warmLightTextSecondary,
+                textMuted: Self.warmLightTextMuted,
+                accent: (0.710, 0.133, 0.369, 1.0),      // #B5225E
+                accentFill: (0.737, 0.153, 0.388, 1.0),  // #BC2763
+                onAccent: (1.000, 1.000, 1.000, 1.0),
+                heroSurface: (0.737, 0.153, 0.388, 1.0),
+                onHero: (1.000, 1.000, 1.000, 1.0)
             )
         case .ink:
+            // Ink / Graphite 中性色阶（保持沉静石板气质）
             return ModeTokens(
                 bg: (0.961, 0.969, 0.980, 1.0),          // #F5F7FA
                 card: (1.000, 1.000, 1.000, 1.0),        // #FFFFFF
@@ -145,11 +170,11 @@ enum ThemePalette: String, CaseIterable, Identifiable {
                 textPrimary: (0.067, 0.094, 0.153, 1.0), // #111827
                 textSecondary: (0.294, 0.333, 0.396, 1.0), // #4B5565
                 textMuted: (0.420, 0.455, 0.529, 1.0),   // #6B7487
-                accent: (0.118, 0.306, 0.475, 1.0),      // #1E4E79
-                accentFill: (0.118, 0.306, 0.475, 1.0),  // #1E4E79
-                onAccent: (1.000, 1.000, 1.000, 1.0),    // #FFFFFF
-                heroSurface: (0.067, 0.094, 0.153, 1.0), // #111827
-                onHero: (1.000, 1.000, 1.000, 1.0)       // #FFFFFF
+                accent: (0.145, 0.310, 0.467, 1.0),      // #254F77
+                accentFill: (0.118, 0.259, 0.396, 1.0),  // #1E4265
+                onAccent: (1.000, 1.000, 1.000, 1.0),
+                heroSurface: (0.094, 0.125, 0.188, 1.0), // #182030
+                onHero: (1.000, 1.000, 1.000, 1.0)
             )
         }
     }
@@ -158,87 +183,87 @@ enum ThemePalette: String, CaseIterable, Identifiable {
         switch self {
         case .coral:
             return ModeTokens(
-                bg: (0.078, 0.055, 0.051, 1.0),          // #140E0D
-                card: (0.114, 0.082, 0.078, 1.0),        // #1D1514
-                raised: (0.157, 0.114, 0.106, 1.0),      // #281D1B
-                textPrimary: (0.976, 0.925, 0.918, 1.0), // #F9ECEA
-                textSecondary: (0.761, 0.671, 0.655, 1.0), // #C2ABA7
-                textMuted: (0.580, 0.490, 0.475, 1.0),   // #947D79
-                accent: (1.000, 0.455, 0.349, 1.0),      // #FF7459
-                accentFill: (0.831, 0.208, 0.110, 1.0),  // #D4351C
-                onAccent: (1.000, 1.000, 1.000, 1.0),    // #FFFFFF
-                heroSurface: (0.831, 0.208, 0.110, 1.0), // #D4351C
-                onHero: (1.000, 1.000, 1.000, 1.0)       // #FFFFFF
+                bg: Self.warmDarkBg,
+                card: Self.warmDarkCard,
+                raised: Self.warmDarkRaised,
+                textPrimary: Self.warmDarkTextPrimary,
+                textSecondary: Self.warmDarkTextSecondary,
+                textMuted: Self.warmDarkTextMuted,
+                accent: (0.941, 0.482, 0.392, 1.0),      // #F07B64
+                accentFill: (0.792, 0.243, 0.157, 1.0),  // #CA3E28
+                onAccent: (1.000, 0.992, 0.980, 1.0),
+                heroSurface: (0.737, 0.220, 0.141, 1.0),
+                onHero: (1.000, 0.992, 0.980, 1.0)
             )
         case .sky:
             return ModeTokens(
-                bg: (0.039, 0.063, 0.094, 1.0),          // #0A1018
-                card: (0.067, 0.098, 0.149, 1.0),        // #111926
-                raised: (0.102, 0.145, 0.212, 1.0),      // #1A2536
-                textPrimary: (0.925, 0.953, 0.988, 1.0), // #ECF3FC
-                textSecondary: (0.639, 0.706, 0.800, 1.0), // #A3B4CC
-                textMuted: (0.463, 0.537, 0.639, 1.0),   // #7689A3
-                accent: (0.322, 0.659, 1.000, 1.0),      // #52A8FF
-                accentFill: (0.039, 0.431, 0.941, 1.0),  // #0A6EF0
-                onAccent: (1.000, 1.000, 1.000, 1.0),    // #FFFFFF
-                heroSurface: (0.039, 0.431, 0.941, 1.0), // #0A6EF0
-                onHero: (1.000, 1.000, 1.000, 1.0)       // #FFFFFF
+                bg: Self.warmDarkBg,
+                card: Self.warmDarkCard,
+                raised: Self.warmDarkRaised,
+                textPrimary: Self.warmDarkTextPrimary,
+                textSecondary: Self.warmDarkTextSecondary,
+                textMuted: Self.warmDarkTextMuted,
+                accent: (0.408, 0.678, 0.961, 1.0),      // #68ADF5
+                accentFill: (0.098, 0.427, 0.808, 1.0),  // #196DCE
+                onAccent: (1.000, 1.000, 1.000, 1.0),
+                heroSurface: (0.090, 0.380, 0.725, 1.0),
+                onHero: (1.000, 1.000, 1.000, 1.0)
             )
         case .mint:
             return ModeTokens(
-                bg: (0.039, 0.078, 0.063, 1.0),          // #0A1410
-                card: (0.067, 0.125, 0.102, 1.0),        // #11201A
-                raised: (0.098, 0.180, 0.145, 1.0),      // #192E25
-                textPrimary: (0.910, 0.969, 0.941, 1.0), // #E8F7F0
-                textSecondary: (0.620, 0.761, 0.698, 1.0), // #9EC2B2
-                textMuted: (0.447, 0.588, 0.525, 1.0),   // #729686
-                accent: (0.220, 0.878, 0.639, 1.0),      // #38E0A3
-                accentFill: (0.000, 0.498, 0.329, 1.0),  // #007F54
-                onAccent: (1.000, 1.000, 1.000, 1.0),    // #FFFFFF
-                heroSurface: (0.000, 0.498, 0.329, 1.0), // #007F54
-                onHero: (1.000, 1.000, 1.000, 1.0)       // #FFFFFF
+                bg: Self.warmDarkBg,
+                card: Self.warmDarkCard,
+                raised: Self.warmDarkRaised,
+                textPrimary: Self.warmDarkTextPrimary,
+                textSecondary: Self.warmDarkTextSecondary,
+                textMuted: Self.warmDarkTextMuted,
+                accent: (0.298, 0.765, 0.541, 1.0),      // #4CC38A
+                accentFill: (0.047, 0.482, 0.345, 1.0),  // #0C7B58
+                onAccent: (1.000, 1.000, 1.000, 1.0),
+                heroSurface: (0.043, 0.424, 0.306, 1.0),
+                onHero: (1.000, 1.000, 1.000, 1.0)
             )
         case .sunburst:
             return ModeTokens(
-                bg: (0.078, 0.067, 0.035, 1.0),          // #141109
-                card: (0.118, 0.098, 0.055, 1.0),        // #1E190E
-                raised: (0.169, 0.141, 0.082, 1.0),      // #2B2415
-                textPrimary: (0.980, 0.953, 0.882, 1.0), // #FAF3E1
-                textSecondary: (0.769, 0.714, 0.592, 1.0), // #C4B697
-                textMuted: (0.588, 0.533, 0.412, 1.0),   // #968869
-                accent: (1.000, 0.784, 0.200, 1.0),      // #FFC833
-                accentFill: (1.000, 0.718, 0.012, 1.0),  // #FFB703
-                onAccent: (0.122, 0.082, 0.000, 1.0),    // #1F1500
-                heroSurface: (1.000, 0.718, 0.012, 1.0), // #FFB703
-                onHero: (0.122, 0.082, 0.000, 1.0)       // #1F1500
+                bg: Self.warmDarkBg,
+                card: Self.warmDarkCard,
+                raised: Self.warmDarkRaised,
+                textPrimary: Self.warmDarkTextPrimary,
+                textSecondary: Self.warmDarkTextSecondary,
+                textMuted: Self.warmDarkTextMuted,
+                accent: (0.961, 0.753, 0.259, 1.0),      // #F5C042
+                accentFill: (0.910, 0.647, 0.078, 1.0),  // #E8A514
+                onAccent: (0.122, 0.082, 0.000, 1.0),
+                heroSurface: (0.863, 0.608, 0.067, 1.0),
+                onHero: (0.122, 0.082, 0.000, 1.0)
             )
         case .berry:
             return ModeTokens(
-                bg: (0.086, 0.047, 0.067, 1.0),          // #160C11
-                card: (0.129, 0.075, 0.102, 1.0),        // #21131A
-                raised: (0.180, 0.106, 0.145, 1.0),      // #2E1B25
-                textPrimary: (0.980, 0.925, 0.949, 1.0), // #FAECF2
-                textSecondary: (0.780, 0.655, 0.710, 1.0), // #C7A7B5
-                textMuted: (0.600, 0.471, 0.529, 1.0),   // #997887
-                accent: (1.000, 0.435, 0.659, 1.0),      // #FF6FA8
-                accentFill: (0.839, 0.141, 0.420, 1.0),  // #D6246B
-                onAccent: (1.000, 1.000, 1.000, 1.0),    // #FFFFFF
-                heroSurface: (0.839, 0.141, 0.420, 1.0), // #D6246B
-                onHero: (1.000, 1.000, 1.000, 1.0)       // #FFFFFF
+                bg: Self.warmDarkBg,
+                card: Self.warmDarkCard,
+                raised: Self.warmDarkRaised,
+                textPrimary: Self.warmDarkTextPrimary,
+                textSecondary: Self.warmDarkTextSecondary,
+                textMuted: Self.warmDarkTextMuted,
+                accent: (0.933, 0.471, 0.659, 1.0),      // #EE78A8
+                accentFill: (0.737, 0.153, 0.388, 1.0),  // #BC2763
+                onAccent: (1.000, 1.000, 1.000, 1.0),
+                heroSurface: (0.686, 0.141, 0.361, 1.0),
+                onHero: (1.000, 1.000, 1.000, 1.0)
             )
         case .ink:
             return ModeTokens(
-                bg: (0.043, 0.051, 0.078, 1.0),          // #0B0D14
-                card: (0.067, 0.078, 0.110, 1.0),        // #11141C
-                raised: (0.102, 0.118, 0.157, 1.0),      // #1A1E28
+                bg: (0.055, 0.067, 0.090, 1.0),          // #0E1117
+                card: (0.086, 0.102, 0.133, 1.0),        // #161A22
+                raised: (0.125, 0.145, 0.188, 1.0),      // #202530
                 textPrimary: (0.933, 0.941, 0.961, 1.0), // #EEF0F5
                 textSecondary: (0.639, 0.663, 0.722, 1.0), // #A3A9B8
                 textMuted: (0.478, 0.510, 0.588, 1.0),   // #7A8296
-                accent: (0.357, 0.608, 0.835, 1.0),      // #5B9BD5
-                accentFill: (0.118, 0.306, 0.475, 1.0),  // #1E4E79
-                onAccent: (1.000, 1.000, 1.000, 1.0),    // #FFFFFF
-                heroSurface: (0.102, 0.133, 0.204, 1.0), // #1A2234
-                onHero: (1.000, 1.000, 1.000, 1.0)       // #FFFFFF
+                accent: (0.443, 0.647, 0.835, 1.0),      // #71A5D5
+                accentFill: (0.157, 0.325, 0.494, 1.0),  // #28537E
+                onAccent: (1.000, 1.000, 1.000, 1.0),
+                heroSurface: (0.118, 0.157, 0.227, 1.0),
+                onHero: (1.000, 1.000, 1.000, 1.0)
             )
         }
     }
@@ -261,13 +286,14 @@ enum ThemeAppearance: String, CaseIterable, Identifiable {
     }
 }
 
-/// 全局可观测主题管理器（使用 UserDefaults 持久化，切换配色后立即同步全应用）
+/// 全局可观测主题管理器（UserDefaults 持久化）
 @Observable
 final class ThemeManager {
     static let shared = ThemeManager()
 
     private static let paletteKey = "selectedThemePalette"
     private static let appearanceKey = "selectedThemeAppearance"
+    private static let backdropKey = "selectedDeskBackdropStyle"
 
     var palette: ThemePalette {
         didSet {
@@ -281,16 +307,25 @@ final class ThemeManager {
         }
     }
 
+    var backdropStyle: DeskBackdropStyle {
+        didSet {
+            UserDefaults.standard.set(backdropStyle.rawValue, forKey: Self.backdropKey)
+        }
+    }
+
     private init() {
         let savedPalette = UserDefaults.standard.string(forKey: Self.paletteKey) ?? ""
         self.palette = ThemePalette(rawValue: savedPalette) ?? .coral
 
         let savedAppearance = UserDefaults.standard.string(forKey: Self.appearanceKey) ?? ""
         self.appearance = ThemeAppearance(rawValue: savedAppearance) ?? .light
+
+        let savedBackdrop = UserDefaults.standard.string(forKey: Self.backdropKey) ?? ""
+        self.backdropStyle = DeskBackdropStyle(rawValue: savedBackdrop) ?? .liquidFrosted
     }
 }
 
-/// 全局动态设计令牌（所有颜色均实时响应 ThemeManager.shared.palette，保持 unslop 4px 网格与同心圆角）
+/// 全局动态设计令牌（遵循 unslop 4px 网格、同心圆角与拟物桌面材质体系）
 enum AppTheme {
     // MARK: - 1. 4px 网格间距 & 同心圆角
 
@@ -299,7 +334,7 @@ enum AppTheme {
     static let innerCardRadius: CGFloat = 12
     static let cardRadius: CGFloat = 16
 
-    // MARK: - 2. 动态表面色阶（内容层保持实心整洁，绝不使用玻璃材质）
+    // MARK: - 2. 动态表面色阶
 
     static var bg: Color {
         let p = ThemeManager.shared.palette
@@ -316,13 +351,11 @@ enum AppTheme {
         return adaptive(light: p.lightTokens.raised, dark: p.darkTokens.raised)
     }
 
-    /// 排班页顶部「今日工牌」专属视觉重心卡（全屏唯一高对比主色焦点块）
     static var heroSurface: Color {
         let p = ThemeManager.shared.palette
         return adaptive(light: p.lightTokens.heroSurface, dark: p.darkTokens.heroSurface)
     }
 
-    /// 「今日工牌」焦点块上的高对比前景色
     static var onHero: Color {
         let p = ThemeManager.shared.palette
         return adaptive(light: p.lightTokens.onHero, dark: p.darkTokens.onHero)
@@ -332,10 +365,75 @@ enum AppTheme {
         let p = ThemeManager.shared.palette
         let l = p.lightTokens.textPrimary
         let d = p.darkTokens.textPrimary
-        return adaptive(light: (l.0, l.1, l.2, 0.08), dark: (d.0, d.1, d.2, 0.08))
+        return adaptive(light: (l.0, l.1, l.2, 0.08), dark: (d.0, d.1, d.2, 0.09))
     }
 
-    // MARK: - 3. 三级文本角色
+    // MARK: - 3. 实物桌面材质令牌（昼：手账纸 / 浅棕缝线皮 / 拉丝银铝；夜：深炭桌垫 / 暗咖皮 / 太空灰钛）
+
+    static var paper: Color {
+        adaptive(
+            light: (0.992, 0.984, 0.969, 1.0), // #FDFBF7
+            dark: (0.110, 0.102, 0.094, 1.0)   // #1C1A18
+        )
+    }
+
+    static var paperBack: Color {
+        adaptive(
+            light: (0.949, 0.929, 0.894, 1.0), // #F2EDE4
+            dark: (0.137, 0.125, 0.114, 1.0)   // #23201D
+        )
+    }
+
+    static var leatherTop: Color {
+        adaptive(
+            light: (0.780, 0.604, 0.447, 1.0), // #C79A72
+            dark: (0.176, 0.141, 0.118, 1.0)   // #2D241E
+        )
+    }
+
+    static var leatherBottom: Color {
+        adaptive(
+            light: (0.604, 0.420, 0.275, 1.0), // #9A6B46
+            dark: (0.106, 0.082, 0.071, 1.0)   // #1B1512
+        )
+    }
+
+    static var leatherStitch: Color {
+        adaptive(
+            light: (0.969, 0.910, 0.831, 0.55), // #F7E8D4 @ 55%
+            dark: (0.773, 0.635, 0.510, 0.35)   // #C5A282 @ 35%
+        )
+    }
+
+    static var metalLight: Color {
+        adaptive(
+            light: (0.925, 0.906, 0.875, 1.0), // #ECE7DF
+            dark: (0.192, 0.180, 0.165, 1.0)   // #312E2A
+        )
+    }
+
+    static var metalDark: Color {
+        adaptive(
+            light: (0.843, 0.816, 0.773, 1.0), // #D7D0C5
+            dark: (0.118, 0.114, 0.106, 1.0)   // #1E1D1B
+        )
+    }
+
+    static var woodRail: Color {
+        adaptive(
+            light: (0.608, 0.420, 0.263, 1.0), // #9B6B43
+            dark: (0.431, 0.294, 0.180, 1.0)   // #6E4B2E
+        )
+    }
+
+    static var waxRed: Color {
+        adaptive(
+            light: (0.725, 0.173, 0.173, 1.0), // #B92C2C
+            dark: (0.851, 0.275, 0.275, 1.0)   // #D94646
+        )
+    }
+
+    // MARK: - 4. 三级文本角色
 
     static var textPrimary: Color {
         let p = ThemeManager.shared.palette
@@ -352,21 +450,18 @@ enum AppTheme {
         return adaptive(light: p.lightTokens.textMuted, dark: p.darkTokens.textMuted)
     }
 
-    // MARK: - 4. 当前主题强调色（文字/图标与填充按钮分离，保证浅/深色全达 WCAG AA 对比度）
+    // MARK: - 5. 当前主题强调色 & 语义色（unslop 柔和校准）
 
-    /// 用于文字、图标、链接与线条强调（在卡片底色上保持 >= 4.5:1）
     static var accent: Color {
         let p = ThemeManager.shared.palette
         return adaptive(light: p.lightTokens.accent, dark: p.darkTokens.accent)
     }
 
-    /// 用于实心胶囊/按钮填充（如选中日期、选中筛选标签、主要按钮）
     static var accentFill: Color {
         let p = ThemeManager.shared.palette
         return adaptive(light: p.lightTokens.accentFill, dark: p.darkTokens.accentFill)
     }
 
-    /// 用于落在 accentFill 填充块之上的文字/图标前景色
     static var onAccent: Color {
         let p = ThemeManager.shared.palette
         return adaptive(light: p.lightTokens.onAccent, dark: p.darkTokens.onAccent)
@@ -374,14 +469,14 @@ enum AppTheme {
 
     static var positive: Color {
         adaptive(
-            light: (0.063, 0.620, 0.337, 1.0), // #109E56
-            dark: (0.220, 0.878, 0.639, 1.0)   // #38E0A3
+            light: (0.086, 0.639, 0.290, 1.0), // #16A34A
+            dark: (0.298, 0.765, 0.541, 1.0)   // #4CC38A
         )
     }
 
     static var warning: Color {
         adaptive(
-            light: (0.761, 0.333, 0.039, 1.0), // #C2550A
+            light: (0.761, 0.380, 0.047, 1.0), // #C2610C
             dark: (0.961, 0.620, 0.043, 1.0)   // #F59E0B
         )
     }
@@ -389,15 +484,14 @@ enum AppTheme {
     static var danger: Color {
         adaptive(
             light: (0.863, 0.149, 0.149, 1.0), // #DC2626
-            dark: (0.973, 0.443, 0.443, 1.0)   // #F87171
+            dark: (0.898, 0.282, 0.302, 1.0)   // #E5484D
         )
     }
 
-    /// 落在 warning / danger 实心角标背景上的文字前景色（浅色白字 / 深色深墨字）
     static var onSemanticFill: Color {
         adaptive(
-            light: (1.000, 1.000, 1.000, 1.0), // #FFFFFF
-            dark: (0.078, 0.067, 0.035, 1.0)   // #141109
+            light: (1.000, 1.000, 1.000, 1.0),
+            dark: (0.086, 0.082, 0.075, 1.0)
         )
     }
 
@@ -416,7 +510,7 @@ enum AppTheme {
     }
 }
 
-// MARK: - 主题选择器组件（首页工具栏弹窗 & 「导入与我」设置页共用）
+// MARK: - 主题选择器组件
 
 struct ThemePaletteSelectorContent: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -444,7 +538,20 @@ struct ThemePaletteSelectorContent: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("明亮鲜艳主题配色")
+                Text("桌面背景氛围")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(AppTheme.textMuted)
+
+                Picker("桌面背景氛围", selection: $manager.backdropStyle) {
+                    ForEach(DeskBackdropStyle.allCases) { style in
+                        Text(style.rawValue).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("主题强调色")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(AppTheme.textMuted)
 
@@ -476,7 +583,6 @@ struct ThemePaletteSelectorContent: View {
                                     }
                                 }
 
-                                // 迷你预览条：展示该主题下工牌与底部色调
                                 HStack(spacing: 4) {
                                     RoundedRectangle(cornerRadius: 3, style: .continuous)
                                         .fill(Color(red: item.lightTokens.heroSurface.0, green: item.lightTokens.heroSurface.1, blue: item.lightTokens.heroSurface.2))
@@ -518,6 +624,7 @@ struct ThemePaletteSelectorContent: View {
         }
         .sensoryFeedback(.selection, trigger: manager.palette)
         .sensoryFeedback(.selection, trigger: manager.appearance)
+        .sensoryFeedback(.selection, trigger: manager.backdropStyle)
     }
 }
 
@@ -530,7 +637,7 @@ struct ThemeSettingsSheet: View {
                 VStack(alignment: .leading, spacing: 16) {
                     ThemePaletteSelectorContent()
 
-                    Text("切换后将实时更新底部玻璃导航、排班工牌、日历选中态与心愿预算图表；内容卡片保持轻量淡彩表面，久看依然清晰舒适。")
+                    Text("桌面表面遵循昼夜中性材质：白天为暖白手账纸与浅棕缝线皮，夜晚为深炭桌垫与暗咖皮；主题色仅点缀挂绳金属扣、游标卡尺与强调状态。")
                         .font(.caption)
                         .foregroundStyle(AppTheme.textMuted)
                 }
@@ -550,9 +657,8 @@ struct ThemeSettingsSheet: View {
     }
 }
 
-// MARK: - Apple HIG Liquid Glass 控制层封装（仅用于悬浮导航与控件层，绝不包裹内容卡片）
+// MARK: - Apple HIG Liquid Glass 控制层封装
 
-/// 将相邻的玻璃控件纳入同一渲染容器，避免玻璃互相采样并支持流体融合过渡
 struct LiquidGlassBarContainer<Content: View>: View {
     var spacing: CGFloat = 8
     @ViewBuilder var content: () -> Content
@@ -604,7 +710,7 @@ private struct LiquidGlassControlModifier: ViewModifier {
 
     @ViewBuilder
     private func fallbackGlass(content: Content, shape: RoundedRectangle) -> some View {
-        let specularTop = Color.white.opacity(colorScheme == .dark ? 0.18 : 0.72)
+        let specularTop = Color.white.opacity(colorScheme == .dark ? 0.16 : 0.72)
         content
             .background {
                 if let tintColor {
@@ -623,11 +729,12 @@ private struct LiquidGlassControlModifier: ViewModifier {
                     lineWidth: 1
                 )
             )
-            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.06), radius: 8, x: 0, y: 2)
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.05), radius: 6, x: 0, y: 2)
     }
 }
 
 private struct SolidCardSurfaceModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
     let cornerRadius: CGFloat
     let highlightedBorder: Color?
 
@@ -636,11 +743,16 @@ private struct SolidCardSurfaceModifier: ViewModifier {
         content
             .background(shape.fill(AppTheme.card))
             .overlay(shape.strokeBorder(highlightedBorder ?? AppTheme.hairline, lineWidth: 1))
+            .shadow(
+                color: colorScheme == .dark ? .clear : Color.black.opacity(0.04),
+                radius: 6,
+                x: 0,
+                y: 2
+            )
     }
 }
 
 extension View {
-    /// Apple HIG Liquid Glass 控件层修饰符（iOS 26+ 使用原生 .glassEffect，低版本回退为高光毛玻璃，开启降低透明度时切为实心表面）
     func liquidGlassControl(
         cornerRadius: CGFloat = AppTheme.controlRadius,
         tintColor: Color? = nil,
@@ -649,7 +761,6 @@ extension View {
         modifier(LiquidGlassControlModifier(cornerRadius: cornerRadius, tintColor: tintColor, interactive: interactive))
     }
 
-    /// 内容层实心卡片表面（遵循 Apple HIG：内容列表与卡片不使用玻璃效果）
     func solidCardSurface(
         cornerRadius: CGFloat = AppTheme.cardRadius,
         highlightedBorder: Color? = nil
@@ -657,7 +768,6 @@ extension View {
         modifier(SolidCardSurfaceModifier(cornerRadius: cornerRadius, highlightedBorder: highlightedBorder))
     }
 
-    /// 单一强调色玻璃按钮（每屏最多一处主要强调动作，自动匹配文字对比度）
     @ViewBuilder
     func liquidGlassProminentAction(
         tintColor: Color = AppTheme.accentFill,

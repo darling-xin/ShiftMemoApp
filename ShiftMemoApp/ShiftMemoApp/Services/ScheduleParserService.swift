@@ -49,19 +49,21 @@ enum ScheduleParseError: LocalizedError {
 }
 
 /// 排班表解析服务：
-/// - 第一层：网格像素检测 + 逐格裁剪识别（彻底消除跨线粘连、彩色底纹漏字及单字“下”漏识）
-/// - 第二层：iOS 26+ Apple Vision 原生表格结构识别 (RecognizeDocumentsRequest)
-/// - 第三层：通用二维坐标网格重建 (列锚点对齐 + 粘连词元拆分 + 空单元格保留)
+/// - 第一层（主引擎）：PixelBand 像素级表格线框探测（兼容双横分组线与深色截图黑边）+ 3 段式高清逐格 RGB/对比度/锚点前缀 OCR
+/// - 第二层（兜底引擎）：针对无边框截图的 2× 放大二维坐标列锚点网格重建（移除会造成跨格粘连的 RecognizeDocumentsRequest）
 /// - 同时支持 Excel / 微信制表符 / CSV 文本直接解析
 enum ScheduleParserService {
 
     private static let ocrCustomWords: [String] = [
         "正1", "正2", "正3", "正4", "正",
-        "正-分处方", "早八点半", "早班", "中班", "夜班",
+        "正1+夜辅", "正2+夜辅", "正3+夜辅", "摆药-艾办+夜辅",
+        "正-分处方", "正-做报表", "正3-点机器", "早八点半",
         "摆药-艾办", "调配", "加药-住院", "01机-住院",
+        "早班", "中班", "夜班",
         "中1", "中2", "中3",
         "夜", "夜辅", "夜辅1", "夜辅2", "下",
-        "休", "调休", "公休", "年假", "请假", "实习生",
+        "休", "补休", "调休", "公休", "年假", "请假", "计生假", "产假", "培训",
+        "盘点", "元旦节", "实习生",
         "姓名", "序号", "周一", "周二", "周三", "周四", "周五", "周六", "周日",
         "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"
     ]
@@ -74,40 +76,40 @@ enum ScheduleParserService {
         category: StaffCategory,
         weekStartDate: Date
     ) async throws -> ScheduleParseResult {
-        let uprightCG = normalizedUprightCGImage(from: image)
-        guard let cgImage = uprightCG ?? resolvedCGImage(from: image) else {
+        guard let cgImage = makeUprightCGImage(from: image) else {
             throw ScheduleParseError.imageDecodingFailed
         }
-        let orientation: CGImagePropertyOrientation = (uprightCG != nil)
-            ? .up
-            : cgImageOrientation(for: image.imageOrientation)
 
-        // 第一层：有边框表格像素网格逐格裁剪识别（彻底防止跨单元格粘连与单字漏识）
-        if orientation == .up,
-           let gridResult = await recognizeWithPixelGridCells(
-               cgImage: cgImage,
-               category: category,
-               weekStartDate: weekStartDate
-           ), !gridResult.drafts.isEmpty {
-            return gridResult
-        }
-
-        // 第二层：iOS 26+ 原生表格结构识别（适合斜拍或弱边框表格）
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            if let nativeResult = try? await recognizeWithDocumentTables(
+        // 第一层：有边框表格 PixelBand 网格探测 + 逐格 3 段式高清 OCR
+        if let buffer = makePixelImageBuffer(from: cgImage),
+           let (hBands, vBands) = detectPixelTableGrid(in: buffer) {
+            let rawCellGrid = await recognizeCellsInGrid(
                 cgImage: cgImage,
-                orientation: orientation,
-                category: category,
-                weekStartDate: weekStartDate
-            ), !nativeResult.drafts.isEmpty {
-                return nativeResult
+                buffer: buffer,
+                hBands: hBands,
+                vBands: vBands
+            )
+            let splitGrid = splitMergedHeaderColumns(rawCellGrid)
+            let nonEmptyGrid = splitGrid.filter { row in
+                row.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            }
+            let parsed = parseTableGrid(nonEmptyGrid, category: category, weekStartDate: weekStartDate)
+            if !parsed.drafts.isEmpty {
+                let tsv = formatGridAsTSV(nonEmptyGrid)
+                let personCount = Set(parsed.drafts.map(\.personName)).count
+                return ScheduleParseResult(
+                    drafts: parsed.drafts,
+                    rawRecognizedTable: tsv,
+                    detectedWeekStart: parsed.detectedWeekStart,
+                    recognitionMethod: "表格网格逐格精准识别",
+                    personCount: personCount
+                )
             }
         }
-        #endif
 
-        // 第三层：通用二维坐标列锚点网格重建（兼容 iOS 17–25 及无边框截图）
-        let boxes = try await recognizeTextBoxes(cgImage: cgImage, orientation: orientation)
+        // 第二层：无明显框线时的 2× 放大二维坐标列锚点网格重建
+        let fallbackImage = makeUpscaledFullImageIfNeeded(cgImage: cgImage) ?? cgImage
+        let boxes = try await recognizeTextBoxes(cgImage: fallbackImage, orientation: .up)
         guard !boxes.isEmpty else {
             throw ScheduleParseError.noRecognizedRows
         }
@@ -126,202 +128,163 @@ enum ScheduleParserService {
         )
     }
 
-    private static func normalizedUprightCGImage(from image: UIImage) -> CGImage? {
-        if image.imageOrientation == .up {
-            return resolvedCGImage(from: image)
+    /// 将任意 EXIF 方向的 UIImage 烘焙为正向 1:1 像素 RGB CGImage
+    private static func makeUprightCGImage(from image: UIImage) -> CGImage? {
+        if image.imageOrientation == .up, let cg = image.cgImage {
+            return cg
         }
         let pixelScale = max(image.scale, 1.0)
-        let pixelSize = CGSize(
-            width: (image.size.width * pixelScale).rounded(),
-            height: (image.size.height * pixelScale).rounded()
-        )
-        guard pixelSize.width >= 1, pixelSize.height >= 1 else { return nil }
+        let pixelW = max(Int((image.size.width * pixelScale).rounded()), 1)
+        let pixelH = max(Int((image.size.height * pixelScale).rounded()), 1)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: pixelSize, format: format)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: pixelW, height: pixelH), format: format)
         let rendered = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: pixelSize))
+            image.draw(in: CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
         }
         return rendered.cgImage
     }
 
-    private static func resolvedCGImage(from image: UIImage) -> CGImage? {
-        if let cg = image.cgImage { return cg }
-        if let ci = image.ciImage {
-            return CIContext().createCGImage(ci, from: ci.extent)
+    private static func makeUpscaledFullImageIfNeeded(cgImage: CGImage) -> CGImage? {
+        let w = cgImage.width
+        let h = cgImage.height
+        guard h < 1100 else { return nil }
+        let scale = 2
+        let newW = w * scale
+        let newH = h * scale
+        guard let ctx = CGContext(
+            data: nil,
+            width: newW,
+            height: newH,
+            bitsPerComponent: 8,
+            bytesPerRow: newW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            return nil
         }
-        return nil
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: newW, height: newH))
+        return ctx.makeImage()
     }
 
-    private static func cgImageOrientation(for uiOrientation: UIImage.Orientation) -> CGImagePropertyOrientation {
-        switch uiOrientation {
-        case .up: return .up
-        case .down: return .down
-        case .left: return .left
-        case .right: return .right
-        case .upMirrored: return .upMirrored
-        case .downMirrored: return .downMirrored
-        case .leftMirrored: return .leftMirrored
-        case .rightMirrored: return .rightMirrored
-        @unknown default: return .up
-        }
+    // MARK: Layer 1 — PixelBand 像素级表格线框探测与 3 段式高清逐格 OCR
+
+    private struct PixelBand: Sendable {
+        var min: Int
+        var max: Int
     }
 
-    // MARK: Layer 1 — 像素网格检测 + 逐格裁剪精准 OCR
-
-    private struct GrayscaleBuffer: Sendable {
+    private struct PixelImageBuffer: Sendable {
         let width: Int
         let height: Int
-        let pixels: [UInt8]
+        let rgba: [UInt8]
+        let luma: [UInt8]
     }
 
     private struct CellInkAnalysis: Sendable {
         let interiorRect: CGRect
-        let bgGray: UInt8
+        let tightRect: CGRect
+        let bgR: Int
+        let bgG: Int
+        let bgB: Int
+        let bgY: Int
         let inkCount: Int
     }
 
     private struct LineScore {
         let ratio: Double
         let maxContig: Int
+        let spanStart: Int
+        let spanEnd: Int
     }
 
-    private static func recognizeWithPixelGridCells(
-        cgImage: CGImage,
-        category: StaffCategory,
-        weekStartDate: Date
-    ) async -> ScheduleParseResult? {
-        guard let buffer = makeGrayscaleBuffer(from: cgImage),
-              let (rowBounds, colBounds) = detectPixelTableGrid(in: buffer) else {
-            return nil
-        }
+    private static func makePixelImageBuffer(from cgImage: CGImage) -> PixelImageBuffer? {
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w > 0, h > 0 else { return nil }
 
-        let rowCount = rowBounds.count - 1
-        let colCount = colBounds.count - 1
-        guard rowCount >= 3, colCount >= 6 else { return nil }
-
-        var grid = [[String]](repeating: [String](repeating: "", count: colCount), count: rowCount)
-        var jobs: [(r: Int, c: Int, ink: CellInkAnalysis)] = []
-        jobs.reserveCapacity(rowCount * colCount)
-
-        for r in 0..<rowCount {
-            for c in 0..<colCount {
-                let ink = analyzeCellInk(
-                    buffer: buffer,
-                    x0: colBounds[c],
-                    y0: rowBounds[r],
-                    x1: colBounds[c + 1],
-                    y1: rowBounds[r + 1]
-                )
-                if ink.inkCount >= 5 {
-                    jobs.append((r, c, ink))
-                }
-            }
-        }
-
-        guard !jobs.isEmpty else { return nil }
-
-        let maxConcurrency = 4
-        await withTaskGroup(of: (Int, Int, String).self) { group in
-            var inFlight = 0
-            for job in jobs {
-                if inFlight >= maxConcurrency, let done = await group.next() {
-                    grid[done.0][done.1] = done.2
-                    inFlight -= 1
-                }
-                group.addTask {
-                    let recognized = recognizeSingleCell(
-                        cgImage: cgImage,
-                        buffer: buffer,
-                        analysis: job.ink
-                    )
-                    return (job.r, job.c, recognized)
-                }
-                inFlight += 1
-            }
-            for await done in group {
-                grid[done.0][done.1] = done.2
-            }
-        }
-
-        let nonEmptyGrid = grid.filter { row in
-            row.contains { !$0.isEmpty }
-        }
-        let parsed = parseTableGrid(nonEmptyGrid, category: category, weekStartDate: weekStartDate)
-        guard !parsed.drafts.isEmpty else { return nil }
-
-        let tsv = formatGridAsTSV(nonEmptyGrid)
-        let personCount = Set(parsed.drafts.map(\.personName)).count
-        return ScheduleParseResult(
-            drafts: parsed.drafts,
-            rawRecognizedTable: tsv,
-            detectedWeekStart: parsed.detectedWeekStart,
-            recognitionMethod: "网格逐格精准识别",
-            personCount: personCount
-        )
-    }
-
-    private static func makeGrayscaleBuffer(from cgImage: CGImage) -> GrayscaleBuffer? {
-        let width = cgImage.width
-        let height = cgImage.height
-        guard width > 0, height > 0 else { return nil }
-        var pixels = [UInt8](repeating: 255, count: width * height)
-        let colorSpace = CGColorSpaceCreateDeviceGray()
-        let ok = pixels.withUnsafeMutableBytes { ptr -> Bool in
+        var rgba = [UInt8](repeating: 255, count: w * h * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ok = rgba.withUnsafeMutableBytes { ptr -> Bool in
             guard let base = ptr.baseAddress,
                   let ctx = CGContext(
                       data: base,
-                      width: width,
-                      height: height,
+                      width: w,
+                      height: h,
                       bitsPerComponent: 8,
-                      bytesPerRow: width,
+                      bytesPerRow: w * 4,
                       space: colorSpace,
-                      bitmapInfo: CGImageAlphaInfo.none.rawValue
+                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
                   ) else {
                 return false
             }
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }
-        return ok ? GrayscaleBuffer(width: width, height: height, pixels: pixels) : nil
+        guard ok else { return nil }
+
+        var luma = [UInt8](repeating: 255, count: w * h)
+        for i in 0..<(w * h) {
+            let p = i * 4
+            let r = Int(rgba[p])
+            let g = Int(rgba[p + 1])
+            let b = Int(rgba[p + 2])
+            luma[i] = UInt8((77 * r + 150 * g + 29 * b) >> 8)
+        }
+        return PixelImageBuffer(width: w, height: h, rgba: rgba, luma: luma)
     }
 
     private static func detectPixelTableGrid(
-        in buffer: GrayscaleBuffer
-    ) -> (rowBounds: [Int], colBounds: [Int])? {
+        in buffer: PixelImageBuffer
+    ) -> (hBands: [PixelBand], vBands: [PixelBand])? {
         let w = buffer.width
         let h = buffer.height
         guard w >= 120, h >= 80 else { return nil }
-        let px = buffer.pixels
-        let gap = max(4, min(8, Int(Double(min(w, h)) * 0.008)))
+
+        let px = buffer.luma
+        let mergeDist = max(8, Int(Double(min(w, h)) * 0.016))
+        let maxSolidThickness = 14
 
         func scoreHorizontalLines(x0: Int, x1: Int) -> [LineScore] {
             let span = max(1, x1 - x0)
-            var scores = [LineScore](repeating: LineScore(ratio: 0, maxContig: 0), count: h)
+            var scores = [LineScore](
+                repeating: LineScore(ratio: 0, maxContig: 0, spanStart: x0, spanEnd: x0),
+                count: h
+            )
             guard h >= 3 else { return scores }
             for y in 1..<(h - 1) {
                 let base = y * w
-                let yU1 = max(0, y - 1) * w
-                let yD1 = min(h - 1, y + 1) * w
-                let yU2 = max(0, y - 2) * w
-                let yD2 = min(h - 1, y + 2) * w
+                let u1 = max(0, y - 1) * w
+                let d1 = min(h - 1, y + 1) * w
+                let u2 = max(0, y - 2) * w
+                let d2 = min(h - 1, y + 2) * w
                 var count = 0
                 var curRun = 0
+                var curStart = x0
                 var gapSinceLast = 0
                 var maxRun = 0
+                var bestS = x0
+                var bestE = x0
+
                 for x in x0..<x1 {
                     let v = Int(px[base + x])
                     let isLine = v < 232 && (
-                        v < 180
-                        || (Int(px[yU2 + x]) - v >= 8 && Int(px[yD2 + x]) - v >= 8)
-                        || (Int(px[yU1 + x]) - v >= 10 && Int(px[yD1 + x]) - v >= 10)
+                        v < 185
+                        || (Int(px[u2 + x]) - v >= 8 && Int(px[d2 + x]) - v >= 8)
+                        || (Int(px[u1 + x]) - v >= 10 && Int(px[d1 + x]) - v >= 10)
                     )
                     if isLine {
+                        if curRun == 0 { curStart = x }
                         count += 1
                         curRun += 1 + gapSinceLast
                         gapSinceLast = 0
-                        if curRun > maxRun { maxRun = curRun }
+                        if curRun > maxRun {
+                            maxRun = curRun
+                            bestS = curStart
+                            bestE = x
+                        }
                     } else if curRun > 0 {
                         gapSinceLast += 1
                         if gapSinceLast > 2 {
@@ -330,37 +293,54 @@ enum ScheduleParserService {
                         }
                     }
                 }
-                scores[y] = LineScore(ratio: Double(count) / Double(span), maxContig: maxRun)
+                scores[y] = LineScore(
+                    ratio: Double(count) / Double(span),
+                    maxContig: maxRun,
+                    spanStart: bestS,
+                    spanEnd: bestE
+                )
             }
             return scores
         }
 
         func scoreVerticalLines(y0: Int, y1: Int) -> [LineScore] {
             let span = max(1, y1 - y0)
-            var scores = [LineScore](repeating: LineScore(ratio: 0, maxContig: 0), count: w)
+            var scores = [LineScore](
+                repeating: LineScore(ratio: 0, maxContig: 0, spanStart: y0, spanEnd: y0),
+                count: w
+            )
             guard w >= 3 else { return scores }
             for x in 1..<(w - 1) {
-                let xL1 = max(0, x - 1)
-                let xR1 = min(w - 1, x + 1)
-                let xL2 = max(0, x - 2)
-                let xR2 = min(w - 1, x + 2)
+                let l1 = max(0, x - 1)
+                let r1 = min(w - 1, x + 1)
+                let l2 = max(0, x - 2)
+                let r2 = min(w - 1, x + 2)
                 var count = 0
                 var curRun = 0
+                var curStart = y0
                 var gapSinceLast = 0
                 var maxRun = 0
+                var bestS = y0
+                var bestE = y0
+
                 for y in y0..<y1 {
                     let row = y * w
                     let v = Int(px[row + x])
                     let isLine = v < 232 && (
-                        v < 180
-                        || (Int(px[row + xL2]) - v >= 8 && Int(px[row + xR2]) - v >= 8)
-                        || (Int(px[row + xL1]) - v >= 10 && Int(px[row + xR1]) - v >= 10)
+                        v < 185
+                        || (Int(px[row + l2]) - v >= 8 && Int(px[row + r2]) - v >= 8)
+                        || (Int(px[row + l1]) - v >= 10 && Int(px[row + r1]) - v >= 10)
                     )
                     if isLine {
+                        if curRun == 0 { curStart = y }
                         count += 1
                         curRun += 1 + gapSinceLast
                         gapSinceLast = 0
-                        if curRun > maxRun { maxRun = curRun }
+                        if curRun > maxRun {
+                            maxRun = curRun
+                            bestS = curStart
+                            bestE = y
+                        }
                     } else if curRun > 0 {
                         gapSinceLast += 1
                         if gapSinceLast > 2 {
@@ -369,12 +349,17 @@ enum ScheduleParserService {
                         }
                     }
                 }
-                scores[x] = LineScore(ratio: Double(count) / Double(span), maxContig: maxRun)
+                scores[x] = LineScore(
+                    ratio: Double(count) / Double(span),
+                    maxContig: maxRun,
+                    spanStart: bestS,
+                    spanEnd: bestE
+                )
             }
             return scores
         }
 
-        func clusterPeakLines(scores: [LineScore], ratioThresh: Double, minContig: Int) -> [Int] {
+        func clusterBands(scores: [LineScore], ratioThresh: Double, minContig: Int) -> [PixelBand] {
             var indices: [Int] = []
             for idx in scores.indices {
                 if scores[idx].ratio >= ratioThresh && scores[idx].maxContig >= minContig {
@@ -382,126 +367,257 @@ enum ScheduleParserService {
                 }
             }
             guard let first = indices.first else { return [] }
-            var groups: [[Int]] = [[first]]
+
+            // 1. 先按连续像素 (idx - prev == 1) 聚合，剔除厚度 > 14px 的深色纯背景块（如深色模式微信上下黑边）
+            var contiguous: [PixelBand] = [PixelBand(min: first, max: first)]
             for idx in indices.dropFirst() {
-                if let lastGroup = groups.last, let prev = lastGroup.last, idx - prev <= gap {
-                    groups[groups.count - 1].append(idx)
+                if idx - contiguous[contiguous.count - 1].max == 1 {
+                    contiguous[contiguous.count - 1].max = idx
                 } else {
-                    groups.append([idx])
+                    contiguous.append(PixelBand(min: idx, max: idx))
                 }
             }
-            return groups.compactMap { group in
-                group.max { lhs, rhs in
-                    if scores[lhs].ratio != scores[rhs].ratio {
-                        return scores[lhs].ratio < scores[rhs].ratio
-                    }
-                    return scores[lhs].maxContig < scores[rhs].maxContig
+            let thinBlocks = contiguous.filter { ($0.max - $0.min + 1) <= maxSolidThickness }
+            guard let firstThin = thinBlocks.first else { return [] }
+
+            // 2. 再合并邻近双线（如 Excel 分组双横线 [282, 289]）为单个 PixelBand，避免产生伪行与残留黑线
+            var merged: [PixelBand] = [firstThin]
+            for block in thinBlocks.dropFirst() {
+                if block.min - merged[merged.count - 1].max <= mergeDist {
+                    merged[merged.count - 1].max = block.max
+                } else {
+                    merged.append(block)
                 }
             }
+            return merged
         }
 
-        func fillMissedLines(_ lines: [Int], scores: [LineScore], minRatio: Double) -> [Int] {
-            guard lines.count >= 3 else { return lines }
-            let diffs = zip(lines, lines.dropFirst()).map { $1 - $0 }.sorted()
-            let med = Double(diffs[diffs.count / 2])
-            guard med >= 8 else { return lines }
-            var result = [lines[0]]
-            for nxt in lines.dropFirst() {
-                let prev = result[result.count - 1]
-                let d = Double(nxt - prev)
-                if d >= 1.75 * med && d <= 2.25 * med {
-                    let mid = (prev + nxt) / 2
-                    let win = max(4, Int(d * 0.12))
-                    let lo = max(prev + 4, mid - win)
-                    let hi = min(nxt - 4, mid + win)
-                    if lo <= hi,
-                       let best = (lo...hi).max(by: { scores[$0].ratio < scores[$1].ratio }),
-                       scores[best].ratio >= minRatio {
-                        result.append(best)
+        func fillMissedVerticalBands(
+            _ bands: [PixelBand],
+            scores: [LineScore],
+            minRatio: Double
+        ) -> [PixelBand] {
+            guard bands.count >= 3 else { return bands }
+            let diffs = zip(bands, bands.dropFirst()).map { $1.min - $0.max }.sorted()
+            let medColW = Double(diffs[diffs.count / 2])
+            guard medColW >= 24 else { return bands }
+
+            var out: [PixelBand] = [bands[0]]
+            for next in bands.dropFirst() {
+                let prev = out[out.count - 1]
+                let gap = next.min - prev.max
+                if Double(gap) >= medColW * 1.45 {
+                    let estParts = max(2, Int((Double(gap) / medColW).rounded()))
+                    let remainingBudget = max(1, 17 - out.count)
+                    let k = min(estParts, remainingBudget)
+                    if k >= 2 {
+                        let win = max(4, Int(Double(gap) * 0.14))
+                        for step in 1..<k {
+                            let expected = prev.max + Int((Double(gap) * Double(step) / Double(k)).rounded())
+                            let lo = max(prev.max + 12, expected - win)
+                            let hi = min(next.min - 12, expected + win)
+                            if lo <= hi,
+                               let bestIdx = (lo...hi).max(by: { scores[$0].ratio < scores[$1].ratio }),
+                               scores[bestIdx].ratio >= minRatio {
+                                out.append(PixelBand(min: bestIdx, max: bestIdx))
+                            } else if expected > prev.max + 12 && expected < next.min - 12 {
+                                out.append(PixelBand(min: expected, max: expected))
+                            }
+                        }
                     }
                 }
-                result.append(nxt)
+                out.append(next)
             }
-            return result
+            return out
         }
 
-        // Pass 1: 全图初探表格主边界
+        func fillMissedHorizontalBands(
+            _ bands: [PixelBand],
+            scores: [LineScore],
+            minRatio: Double
+        ) -> [PixelBand] {
+            guard bands.count >= 3 else { return bands }
+            let diffs = zip(bands, bands.dropFirst()).map { $1.min - $0.max }.sorted()
+            let medRowH = Double(diffs[diffs.count / 2])
+            guard medRowH >= 12 else { return bands }
+
+            var out: [PixelBand] = [bands[0]]
+            for next in bands.dropFirst() {
+                let prev = out[out.count - 1]
+                let gap = next.min - prev.max
+                if Double(gap) >= medRowH * 1.75 && Double(gap) <= medRowH * 3.3 {
+                    let k = max(2, Int((Double(gap) / medRowH).rounded()))
+                    let win = max(4, Int(Double(gap) * 0.12))
+                    for step in 1..<k {
+                        let expected = prev.max + Int((Double(gap) * Double(step) / Double(k)).rounded())
+                        let lo = max(prev.max + 8, expected - win)
+                        let hi = min(next.min - 8, expected + win)
+                        if lo <= hi,
+                           let bestIdx = (lo...hi).max(by: { scores[$0].ratio < scores[$1].ratio }),
+                           scores[bestIdx].ratio >= minRatio {
+                            out.append(PixelBand(min: bestIdx, max: bestIdx))
+                        }
+                    }
+                }
+                out.append(next)
+            }
+            return out
+        }
+
+        // Pass 1: 全图扫描水平线，定位表格外接水平与垂直跨度
         let hScores1 = scoreHorizontalLines(x0: 0, x1: w)
-        let vScores1 = scoreVerticalLines(y0: 0, y1: h)
-        let hl1 = clusterPeakLines(
+        let hBands1 = clusterBands(
             scores: hScores1,
             ratioThresh: 0.35,
             minContig: max(40, Int(Double(w) * 0.15))
         )
-        let vl1 = clusterPeakLines(
-            scores: vScores1,
-            ratioThresh: 0.30,
-            minContig: max(36, Int(Double(h) * 0.15))
-        )
-        guard hl1.count >= 4, vl1.count >= 5 else { return nil }
+        guard hBands1.count >= 4 else { return nil }
 
-        // Pass 2: 仅在表格跨度内精检并区分真实连续框线与文字笔画
-        let y0 = hl1[0]
-        let y1 = hl1[hl1.count - 1]
-        let x0 = vl1[0] > 30 ? 0 : vl1[0]
-        let x1 = (w - vl1[vl1.count - 1]) > 30 ? w : vl1[vl1.count - 1]
-        let spanW = max(1, x1 - x0)
-        let spanH = max(1, y1 - y0)
+        var starts: [Int] = []
+        var ends: [Int] = []
+        for band in hBands1 {
+            for y in band.min...band.max {
+                if hScores1[y].ratio >= 0.35 {
+                    starts.append(hScores1[y].spanStart)
+                    ends.append(hScores1[y].spanEnd)
+                }
+            }
+        }
+        guard !starts.isEmpty, !ends.isEmpty else { return nil }
+        starts.sort()
+        ends.sort()
+        let tLeft = starts[starts.count / 2]
+        let tRight = ends[ends.count / 2]
+        guard tRight - tLeft >= 80 else { return nil }
 
-        let hScores2 = scoreHorizontalLines(x0: x0, x1: x1)
-        let vScores2 = scoreVerticalLines(y0: y0, y1: y1)
-        var hl = clusterPeakLines(
+        // Pass 2: 严格在表格水平范围内精细扫描全部水平线
+        let hScores2 = scoreHorizontalLines(x0: tLeft, x1: min(w, tRight + 1))
+        var hBands = clusterBands(
             scores: hScores2,
-            ratioThresh: 0.50,
-            minContig: max(40, Int(Double(spanW) * 0.22))
+            ratioThresh: 0.45,
+            minContig: max(40, Int(Double(tRight - tLeft) * 0.22))
         )
-        var vl = clusterPeakLines(
-            scores: vScores2,
-            ratioThresh: 0.50,
-            minContig: max(36, Int(Double(spanH) * 0.22))
-        )
-        hl = fillMissedLines(hl, scores: hScores2, minRatio: 0.25)
-        vl = fillMissedLines(vl, scores: vScores2, minRatio: 0.25)
+        hBands = cleanBands(hBands, minCellGap: 12)
+        hBands = fillMissedHorizontalBands(hBands, scores: hScores2, minRatio: 0.18)
+        guard hBands.count >= 4 else { return nil }
 
-        guard hl.count >= 2, vl.count >= 2 else { return nil }
+        // Pass 3: 扫描垂直分隔线（表体范围：跳过顶部 1~2 行合并横幅/节假日行以免稀释竖线得分）
+        let tTop = hBands.first!.min
+        let tBot = hBands.last!.max
+        guard tBot - tTop >= 60 else { return nil }
 
-        let rowDiffs = zip(hl, hl.dropFirst()).map { $1 - $0 }.sorted()
-        let colDiffs = zip(vl, vl.dropFirst()).map { $1 - $0 }.sorted()
-        let medRowH = rowDiffs[rowDiffs.count / 2]
-        let medColW = colDiffs[colDiffs.count / 2]
+        let bodyTop = hBands.count >= 7 ? hBands[min(2, hBands.count - 3)].min : tTop
+        let bodyBot = tBot
+        let bodySpanH = max(1, bodyBot - bodyTop)
 
-        // 截图贴边裁剪时补齐外侧边缘列/行
-        if vl[0] > max(28, Int(Double(medColW) * 0.45)) {
-            let inkRows = (0..<(hl.count - 1)).filter { r in
-                analyzeCellInk(buffer: buffer, x0: 0, y0: hl[r], x1: vl[0], y1: hl[r + 1]).inkCount >= 5
-            }.count
-            if inkRows >= 2 { vl.insert(0, at: 0) }
+        let vScores = scoreVerticalLines(y0: bodyTop, y1: min(h, bodyBot + 1))
+        var vBands = clusterBands(
+            scores: vScores,
+            ratioThresh: 0.42,
+            minContig: max(30, Int(Double(bodySpanH) * 0.20))
+        ).filter { $0.max >= tLeft - 6 && $0.min <= tRight + 6 }
+
+        // 补全左右可能被漏掉的外框线
+        let tableW = tRight - tLeft
+        if let firstV = vBands.first, firstV.min - tLeft > Int(Double(tableW) * 0.04) {
+            vBands.insert(PixelBand(min: tLeft, max: tLeft), at: 0)
         }
-        if let lastV = vl.last, (w - lastV) > max(28, Int(Double(medColW) * 0.45)) {
-            let inkRows = (0..<(hl.count - 1)).filter { r in
-                analyzeCellInk(buffer: buffer, x0: lastV, y0: hl[r], x1: w, y1: hl[r + 1]).inkCount >= 5
-            }.count
-            if inkRows >= 2 { vl.append(w) }
-        }
-        if hl[0] > max(16, Int(Double(medRowH) * 0.45)) {
-            let inkCols = (0..<(vl.count - 1)).filter { c in
-                analyzeCellInk(buffer: buffer, x0: vl[c], y0: 0, x1: vl[c + 1], y1: hl[0]).inkCount >= 5
-            }.count
-            if inkCols >= 2 { hl.insert(0, at: 0) }
-        }
-        if let lastH = hl.last, (h - lastH) > max(16, Int(Double(medRowH) * 0.45)) {
-            let inkCols = (0..<(vl.count - 1)).filter { c in
-                analyzeCellInk(buffer: buffer, x0: vl[c], y0: lastH, x1: vl[c + 1], y1: h).inkCount >= 5
-            }.count
-            if inkCols >= 2 { hl.append(h) }
+        if let lastV = vBands.last, tRight - lastV.max > Int(Double(tableW) * 0.04) {
+            vBands.append(PixelBand(min: tRight, max: tRight))
         }
 
-        guard hl.count >= 4, hl.count <= 81, vl.count >= 7, vl.count <= 17 else { return nil }
-        return (hl, vl)
+        vBands = cleanBands(vBands, minCellGap: 20)
+        vBands = fillMissedVerticalBands(vBands, scores: vScores, minRatio: 0.14)
+        vBands = cleanBands(vBands, minCellGap: 20)
+
+        // 若截图贴边裁剪导致最外侧列/行无边框线，检测外侧墨迹并补齐
+        if hBands.count >= 2 && vBands.count >= 2 {
+            let rowDiffs = zip(hBands, hBands.dropFirst()).map { $1.min - $0.max }.sorted()
+            let colDiffs = zip(vBands, vBands.dropFirst()).map { $1.min - $0.max }.sorted()
+            let medRowH = rowDiffs[rowDiffs.count / 2]
+            let medColW = colDiffs[colDiffs.count / 2]
+
+            if vBands[0].min > max(28, Int(Double(medColW) * 0.45)) {
+                let inkRows = (0..<(hBands.count - 1)).filter { r in
+                    analyzeCellInk(
+                        buffer: buffer,
+                        x0: 0,
+                        y0: hBands[r].max,
+                        x1: vBands[0].min,
+                        y1: hBands[r + 1].min
+                    ).inkCount >= 4
+                }.count
+                if inkRows >= 2 {
+                    vBands.insert(PixelBand(min: 0, max: 0), at: 0)
+                }
+            }
+            if let lastV = vBands.last, (w - lastV.max) > max(28, Int(Double(medColW) * 0.45)) {
+                let inkRows = (0..<(hBands.count - 1)).filter { r in
+                    analyzeCellInk(
+                        buffer: buffer,
+                        x0: lastV.max,
+                        y0: hBands[r].max,
+                        x1: w,
+                        y1: hBands[r + 1].min
+                    ).inkCount >= 4
+                }.count
+                if inkRows >= 2 {
+                    vBands.append(PixelBand(min: w, max: w))
+                }
+            }
+            if hBands[0].min > max(16, Int(Double(medRowH) * 0.45)) {
+                let inkCols = (0..<(vBands.count - 1)).filter { c in
+                    analyzeCellInk(
+                        buffer: buffer,
+                        x0: vBands[c].max,
+                        y0: 0,
+                        x1: vBands[c + 1].min,
+                        y1: hBands[0].min
+                    ).inkCount >= 4
+                }.count
+                if inkCols >= 2 {
+                    hBands.insert(PixelBand(min: 0, max: 0), at: 0)
+                }
+            }
+            if let lastH = hBands.last, (h - lastH.max) > max(16, Int(Double(medRowH) * 0.45)) {
+                let inkCols = (0..<(vBands.count - 1)).filter { c in
+                    analyzeCellInk(
+                        buffer: buffer,
+                        x0: vBands[c].max,
+                        y0: lastH.max,
+                        x1: vBands[c + 1].min,
+                        y1: h
+                    ).inkCount >= 4
+                }.count
+                if inkCols >= 2 {
+                    hBands.append(PixelBand(min: h, max: h))
+                }
+            }
+        }
+
+        let rowCount = hBands.count - 1
+        let colCount = vBands.count - 1
+        guard (3...80).contains(rowCount), (5...16).contains(colCount) else {
+            return nil
+        }
+        return (hBands, vBands)
+    }
+
+    private static func cleanBands(_ bands: [PixelBand], minCellGap: Int) -> [PixelBand] {
+        guard bands.count >= 2 else { return bands }
+        var out: [PixelBand] = [bands[0]]
+        for band in bands.dropFirst() {
+            if band.min - out[out.count - 1].max < minCellGap {
+                out[out.count - 1].max = max(out[out.count - 1].max, band.max)
+            } else {
+                out.append(band)
+            }
+        }
+        return out
     }
 
     private static func analyzeCellInk(
-        buffer: GrayscaleBuffer,
+        buffer: PixelImageBuffer,
         x0: Int,
         y0: Int,
         x1: Int,
@@ -511,124 +627,324 @@ enum ScheduleParserService {
         let cellH = y1 - y0
         let padX = max(2, min(4, cellW / 14))
         let padY = max(2, min(4, cellH / 10))
-        let ix0 = x0 + padX
-        let iy0 = y0 + padY
-        let ix1 = x1 - padX
-        let iy1 = y1 - padY
+        let ix0 = max(0, x0 + padX)
+        let iy0 = max(0, y0 + padY)
+        let ix1 = min(buffer.width, x1 - padX)
+        let iy1 = min(buffer.height, y1 - padY)
         guard ix1 - ix0 >= 6, iy1 - iy0 >= 4 else {
-            return CellInkAnalysis(interiorRect: .zero, bgGray: 255, inkCount: 0)
+            return CellInkAnalysis(
+                interiorRect: .zero,
+                tightRect: .zero,
+                bgR: 255, bgG: 255, bgB: 255, bgY: 255,
+                inkCount: 0
+            )
         }
 
         let w = buffer.width
-        let px = buffer.pixels
-        var edgeVals: [UInt8] = []
-        edgeVals.reserveCapacity((ix1 - ix0) * 2)
-        let topRow = iy0 * w
-        let botRow = (iy1 - 1) * w
-        for x in ix0..<ix1 {
-            edgeVals.append(px[topRow + x])
-            edgeVals.append(px[botRow + x])
+        let rgba = buffer.rgba
+        let luma = buffer.luma
+
+        var edgeR: [UInt8] = []
+        var edgeG: [UInt8] = []
+        var edgeB: [UInt8] = []
+        var edgeY: [UInt8] = []
+        let cap = (ix1 - ix0) * 2 + (iy1 - iy0) * 2
+        edgeR.reserveCapacity(cap)
+        edgeG.reserveCapacity(cap)
+        edgeB.reserveCapacity(cap)
+        edgeY.reserveCapacity(cap)
+
+        func appendEdge(x: Int, y: Int) {
+            let idx = y * w + x
+            let p = idx * 4
+            edgeR.append(rgba[p])
+            edgeG.append(rgba[p + 1])
+            edgeB.append(rgba[p + 2])
+            edgeY.append(luma[idx])
         }
-        edgeVals.sort()
-        let bgGray = edgeVals[min(edgeVals.count - 1, (edgeVals.count * 3) / 4)]
+
+        for x in ix0..<ix1 {
+            appendEdge(x: x, y: iy0)
+            appendEdge(x: x, y: iy1 - 1)
+        }
+        for y in iy0..<iy1 {
+            appendEdge(x: ix0, y: y)
+            appendEdge(x: ix1 - 1, y: y)
+        }
+
+        edgeR.sort()
+        edgeG.sort()
+        edgeB.sort()
+        edgeY.sort()
+        let p75 = min(edgeR.count - 1, (edgeR.count * 3) / 4)
+        let bgR = Int(edgeR[p75])
+        let bgG = Int(edgeG[p75])
+        let bgB = Int(edgeB[p75])
+        let bgY = Int(edgeY[p75])
 
         var inkCount = 0
-        let bgInt = Int(bgGray)
+        var minX = ix1
+        var minY = iy1
+        var maxX = ix0
+        var maxY = iy0
+
         for y in iy0..<iy1 {
             let row = y * w
             for x in ix0..<ix1 {
-                if bgInt - Int(px[row + x]) >= 38 {
+                let idx = row + x
+                let p = idx * 4
+                let dr = abs(Int(rgba[p]) - bgR)
+                let dg = abs(Int(rgba[p + 1]) - bgG)
+                let db = abs(Int(rgba[p + 2]) - bgB)
+                let dy = bgY - Int(luma[idx])
+                let diff = max(max(dr, dg), max(db, dy))
+                if diff >= 26 {
                     inkCount += 1
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
                 }
             }
         }
 
-        let rect = CGRect(x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0)
-        return CellInkAnalysis(interiorRect: rect, bgGray: bgGray, inkCount: inkCount)
+        let interiorRect = CGRect(x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0)
+        guard inkCount >= 4, minX <= maxX, minY <= maxY else {
+            return CellInkAnalysis(
+                interiorRect: interiorRect,
+                tightRect: interiorRect,
+                bgR: bgR, bgG: bgG, bgB: bgB, bgY: bgY,
+                inkCount: inkCount
+            )
+        }
+
+        let tx0 = max(ix0, minX - 10)
+        let ty0 = max(iy0, minY - 10)
+        let tx1 = min(ix1, maxX + 11)
+        let ty1 = min(iy1, maxY + 11)
+        let tightRect = CGRect(x: tx0, y: ty0, width: max(1, tx1 - tx0), height: max(1, ty1 - ty0))
+
+        return CellInkAnalysis(
+            interiorRect: interiorRect,
+            tightRect: tightRect,
+            bgR: bgR, bgG: bgG, bgB: bgB, bgY: bgY,
+            inkCount: inkCount
+        )
     }
 
-    private static func recognizeSingleCell(
+    private static func recognizeCellsInGrid(
         cgImage: CGImage,
-        buffer: GrayscaleBuffer,
-        analysis: CellInkAnalysis
-    ) -> String {
-        guard let cropped = cgImage.cropping(to: analysis.interiorRect) else { return "" }
+        buffer: PixelImageBuffer,
+        hBands: [PixelBand],
+        vBands: [PixelBand]
+    ) async -> [[String]] {
+        let rowCount = hBands.count - 1
+        let colCount = vBands.count - 1
+        var grid = Array(repeating: Array(repeating: "", count: colCount), count: rowCount)
+        var tasks: [(row: Int, col: Int, ink: CellInkAnalysis)] = []
+        tasks.reserveCapacity(rowCount * colCount)
 
-        let scale = max(2.0, min(3.0, 72.0 / max(analysis.interiorRect.height, 1.0)))
-        let pad: CGFloat = 20
-        let drawW = analysis.interiorRect.width * scale
-        let drawH = analysis.interiorRect.height * scale
-        let outW = max(1, Int((drawW + pad * 2).rounded()))
-        let outH = max(1, Int((drawH + pad * 2).rounded()))
-
-        let colorSpace = CGColorSpaceCreateDeviceGray()
-        if let ctx = CGContext(
-            data: nil,
-            width: outW,
-            height: outH,
-            bitsPerComponent: 8,
-            bytesPerRow: outW,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) {
-            ctx.setFillColor(UIColor(white: CGFloat(analysis.bgGray) / 255.0, alpha: 1.0).cgColor)
-            ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
-            ctx.interpolationQuality = .high
-            ctx.draw(cropped, in: CGRect(x: pad, y: pad, width: drawW, height: drawH))
-            if let paddedCG = ctx.makeImage() {
-                let first = performCellTextRequest(on: paddedCG, minimumTextHeight: 0.04)
-                if !first.isEmpty { return first }
+        for r in 0..<rowCount {
+            for c in 0..<colCount {
+                let ink = analyzeCellInk(
+                    buffer: buffer,
+                    x0: vBands[c].max,
+                    y0: hBands[r].max,
+                    x1: vBands[c + 1].min,
+                    y1: hBands[r + 1].min
+                )
+                if ink.inkCount >= 4 {
+                    tasks.append((r, c, ink))
+                }
             }
         }
 
-        // 单字/浅色底纹补救：3x 高对比二值化白底黑字重试（解决孤立“下”“正”偶发漏识）
-        if let binaryCG = makeHighContrastCellCGImage(buffer: buffer, analysis: analysis) {
-            return performCellTextRequest(on: binaryCG, minimumTextHeight: 0.01)
-        }
-        return ""
-    }
+        guard !tasks.isEmpty else { return grid }
 
-    private static func makeHighContrastCellCGImage(
-        buffer: GrayscaleBuffer,
-        analysis: CellInkAnalysis
-    ) -> CGImage? {
-        let ix0 = Int(analysis.interiorRect.minX)
-        let iy0 = Int(analysis.interiorRect.minY)
-        let iw = Int(analysis.interiorRect.width)
-        let ih = Int(analysis.interiorRect.height)
-        guard iw > 0, ih > 0 else { return nil }
+        let maxConcurrent = 4
+        await withTaskGroup(of: (Int, Int, String).self) { group in
+            var nextIdx = 0
+            while nextIdx < min(maxConcurrent, tasks.count) {
+                let item = tasks[nextIdx]
+                nextIdx += 1
+                group.addTask {
+                    let text = recognizeSingleCell(cgImage: cgImage, analysis: item.ink)
+                    return (item.row, item.col, text)
+                }
+            }
 
-        let scale = 3
-        let pad = 28
-        let scaledW = iw * scale
-        let scaledH = ih * scale
-        let outW = scaledW + pad * 2
-        let outH = scaledH + pad * 2
-
-        var outPixels = [UInt8](repeating: 255, count: outW * outH)
-        let bgInt = Int(analysis.bgGray)
-        let bw = buffer.width
-        let px = buffer.pixels
-
-        for sy in 0..<ih {
-            let srcRow = (iy0 + sy) * bw
-            for sx in 0..<iw {
-                let isInk = (bgInt - Int(px[srcRow + ix0 + sx])) >= 34
-                if isInk {
-                    let dstY0 = pad + sy * scale
-                    let dstX0 = pad + sx * scale
-                    for dy in 0..<scale {
-                        let dstRow = (dstY0 + dy) * outW
-                        for dx in 0..<scale {
-                            outPixels[dstRow + dstX0 + dx] = 0
-                        }
+            while let (r, c, text) = await group.next() {
+                grid[r][c] = text
+                if nextIdx < tasks.count {
+                    let item = tasks[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        let text = recognizeSingleCell(cgImage: cgImage, analysis: item.ink)
+                        return (item.row, item.col, text)
                     }
                 }
             }
         }
 
-        let colorSpace = CGColorSpaceCreateDeviceGray()
-        return outPixels.withUnsafeMutableBytes { ptr -> CGImage? in
+        return grid
+    }
+
+    private static func hasMeaningfulGlyph(_ text: String) -> Bool {
+        let borderNoise = CharacterSet(charactersIn: "|｜:：·•.,，;；'\"\\/")
+            .union(.whitespacesAndNewlines)
+        return !text.trimmingCharacters(in: borderNoise).isEmpty
+    }
+
+    /// 3 段式单格识别：
+    /// 1) Tight RGB 平滑放大（~96px 高）+ 语言校正
+    /// 2) 4× 平滑 RGB 放大后软斜坡对比度拉伸（diff <= 12 -> 白, diff >= 46 -> 黑）
+    /// 3) 对孤立低笔画单字（如“下”“休”“正”）增加左侧锚点前缀“班次 ”强制触发 Vision 文本行检测
+    private static func recognizeSingleCell(
+        cgImage: CGImage,
+        analysis: CellInkAnalysis
+    ) -> String {
+        // Pass 1: Tight RGB Smooth Upscale
+        if let pass1CG = makeTightRGBUpscaledCell(cgImage: cgImage, analysis: analysis) {
+            let text1 = performCellTextRequest(on: pass1CG, usesLanguageCorrection: true)
+            if hasMeaningfulGlyph(text1) {
+                return text1
+            }
+        }
+
+        // Pass 2: Smooth 4× Contrast-Stretched Rescue
+        guard let pass2CG = makeSmoothContrastStretchedCell(cgImage: cgImage, analysis: analysis) else {
+            return ""
+        }
+        let text2 = performCellTextRequest(on: pass2CG, usesLanguageCorrection: false)
+        if hasMeaningfulGlyph(text2) {
+            return text2
+        }
+
+        // Pass 3: Anchor-Prefix Single-Glyph Rescue
+        guard analysis.inkCount >= 8,
+              let anchoredCG = makeAnchorPrefixRescueCell(glyphImage: pass2CG) else {
+            return ""
+        }
+        let raw3 = performCellTextRequest(on: anchoredCG, usesLanguageCorrection: true)
+        return stripAnchorPrefix(from: raw3)
+    }
+
+    private static func makeTightRGBUpscaledCell(
+        cgImage: CGImage,
+        analysis: CellInkAnalysis
+    ) -> CGImage? {
+        guard let cropped = cgImage.cropping(to: analysis.tightRect) else { return nil }
+        let srcW = cropped.width
+        let srcH = cropped.height
+        guard srcW > 0, srcH > 0 else { return nil }
+
+        let scale = max(2.0, min(4.0, 96.0 / max(Double(srcH), 1.0)))
+        let pad = 28
+        let scaledW = max(1, Int((Double(srcW) * scale).rounded()))
+        let scaledH = max(1, Int((Double(srcH) * scale).rounded()))
+        let outW = scaledW + pad * 2
+        let outH = scaledH + pad * 2
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: outW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.setFillColor(
+            red: CGFloat(analysis.bgR) / 255.0,
+            green: CGFloat(analysis.bgG) / 255.0,
+            blue: CGFloat(analysis.bgB) / 255.0,
+            alpha: 1.0
+        )
+        ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
+        ctx.interpolationQuality = .high
+        ctx.draw(cropped, in: CGRect(x: pad, y: pad, width: scaledW, height: scaledH))
+        return ctx.makeImage()
+    }
+
+    private static func makeSmoothContrastStretchedCell(
+        cgImage: CGImage,
+        analysis: CellInkAnalysis
+    ) -> CGImage? {
+        guard let cropped = cgImage.cropping(to: analysis.tightRect) else { return nil }
+        let srcW = cropped.width
+        let srcH = cropped.height
+        guard srcW > 0, srcH > 0 else { return nil }
+
+        let scale = 4
+        let upW = srcW * scale
+        let upH = srcH * scale
+        var upRGBA = [UInt8](repeating: 255, count: upW * upH * 4)
+
+        let rgbSpace = CGColorSpaceCreateDeviceRGB()
+        let drawOK = upRGBA.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: upW,
+                      height: upH,
+                      bitsPerComponent: 8,
+                      bytesPerRow: upW * 4,
+                      space: rgbSpace,
+                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                  ) else {
+                return false
+            }
+            ctx.setFillColor(
+                red: CGFloat(analysis.bgR) / 255.0,
+                green: CGFloat(analysis.bgG) / 255.0,
+                blue: CGFloat(analysis.bgB) / 255.0,
+                alpha: 1.0
+            )
+            ctx.fill(CGRect(x: 0, y: 0, width: upW, height: upH))
+            ctx.interpolationQuality = .high
+            ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: upW, height: upH))
+            return true
+        }
+        guard drawOK else { return nil }
+
+        let pad = 32
+        let outW = upW + pad * 2
+        let outH = upH + pad * 2
+        var grayOut = [UInt8](repeating: 255, count: outW * outH)
+
+        let bgR = analysis.bgR
+        let bgG = analysis.bgG
+        let bgB = analysis.bgB
+        let bgY = analysis.bgY
+
+        for sy in 0..<upH {
+            let srcRow = sy * upW * 4
+            let dstRow = (sy + pad) * outW + pad
+            for sx in 0..<upW {
+                let p = srcRow + sx * 4
+                let r = Int(upRGBA[p])
+                let g = Int(upRGBA[p + 1])
+                let b = Int(upRGBA[p + 2])
+                let y = (77 * r + 150 * g + 29 * b) >> 8
+                let diff = max(max(abs(r - bgR), abs(g - bgG)), max(abs(b - bgB), bgY - y))
+                let outVal: UInt8
+                if diff <= 12 {
+                    outVal = 255
+                } else if diff >= 46 {
+                    outVal = 0
+                } else {
+                    let t = Double(diff - 12) / 34.0
+                    outVal = UInt8(max(0, min(255, Int(((1.0 - t) * 255.0).rounded()))))
+                }
+                grayOut[dstRow + sx] = outVal
+            }
+        }
+
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        return grayOut.withUnsafeMutableBytes { ptr -> CGImage? in
             guard let base = ptr.baseAddress,
                   let ctx = CGContext(
                       data: base,
@@ -636,7 +952,7 @@ enum ScheduleParserService {
                       height: outH,
                       bitsPerComponent: 8,
                       bytesPerRow: outW,
-                      space: colorSpace,
+                      space: graySpace,
                       bitmapInfo: CGImageAlphaInfo.none.rawValue
                   ) else {
                 return nil
@@ -645,12 +961,67 @@ enum ScheduleParserService {
         }
     }
 
-    private static func performCellTextRequest(on cgImage: CGImage, minimumTextHeight: Float) -> String {
+    private static func makeAnchorPrefixRescueCell(glyphImage: CGImage) -> CGImage? {
+        let prefix = "班次 "
+        let font = UIFont.systemFont(ofSize: 44, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: UIColor.black
+        ]
+        let prefixSize = (prefix as NSString).size(withAttributes: attrs)
+        let leftPad: CGFloat = 24
+        let rightPad: CGFloat = 28
+        let glyphW = CGFloat(glyphImage.width)
+        let glyphH = CGFloat(glyphImage.height)
+        let outH = max(glyphH + 16, 120)
+        let outW = max(leftPad + prefixSize.width + 6 + glyphW + rightPad, 220)
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: outW, height: outH), format: format)
+        let rendered = renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
+
+            let textY = (outH - prefixSize.height) * 0.5
+            (prefix as NSString).draw(at: CGPoint(x: leftPad, y: textY), withAttributes: attrs)
+
+            let glyphX = leftPad + prefixSize.width + 6
+            let glyphY = (outH - glyphH) * 0.5
+            UIImage(cgImage: glyphImage).draw(in: CGRect(x: glyphX, y: glyphY, width: glyphW, height: glyphH))
+        }
+        return rendered.cgImage
+    }
+
+    private static func stripAnchorPrefix(from raw: String) -> String {
+        let trimmed = raw
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        var result = trimmed
+        for prefix in ["班次", "班吹", "班", "次"] {
+            if result.hasPrefix(prefix) {
+                result = String(result.dropFirst(prefix.count))
+                if prefix == "班次" { break }
+            }
+        }
+        let noise = CharacterSet(charactersIn: ":：|｜·•.,，;；-_'\"\\/ ")
+            .union(.whitespacesAndNewlines)
+        result = result.trimmingCharacters(in: noise)
+        return result
+    }
+
+    private static func performCellTextRequest(
+        on cgImage: CGImage,
+        usesLanguageCorrection: Bool
+    ) -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["zh-Hans", "en-US"]
-        request.usesLanguageCorrection = false
-        request.minimumTextHeight = minimumTextHeight
+        request.usesLanguageCorrection = usesLanguageCorrection
+        request.minimumTextHeight = 0.0
         request.customWords = ocrCustomWords
 
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
@@ -671,125 +1042,92 @@ enum ScheduleParserService {
             return lhs.boundingBox.minX < rhs.boundingBox.minX
         }
 
-        var merged = ""
-        for obs in sorted {
-            guard let top = obs.topCandidates(1).first else { continue }
-            let part = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !part.isEmpty else { continue }
-            merged = mergeCellFragments(merged, part)
-        }
-        return merged
+        let lines = sorted.compactMap { $0.topCandidates(1).first?.string }
+        return normalizeCellText(lines.joined(separator: "\n"))
     }
 
-    // MARK: Layer 2 — iOS 26+ RecognizeDocumentsRequest 原生表格提取
+    /// 若像素网格探测漏掉了某条极浅竖线导致表头一格同时包含两个星期或日期，则自动拆分为多列，防止后续列整体左移
+    private static func splitMergedHeaderColumns(_ grid: [[String]]) -> [[String]] {
+        guard !grid.isEmpty else { return grid }
+        let maxCols = grid.map(\.count).max() ?? 0
+        guard maxCols >= 2 else { return grid }
 
-    #if compiler(>=6.2)
-    @available(iOS 26.0, *)
-    private static func recognizeWithDocumentTables(
-        cgImage: CGImage,
-        orientation: CGImagePropertyOrientation,
-        category: StaffCategory,
-        weekStartDate: Date
-    ) async throws -> ScheduleParseResult? {
-        var request = RecognizeDocumentsRequest()
-        request.textRecognitionOptions.recognitionLanguages = [
-            Locale.Language(identifier: "zh-Hans"),
-            Locale.Language(identifier: "en-US")
-        ]
-        request.textRecognitionOptions.useLanguageCorrection = true
-        request.textRecognitionOptions.minimumTextHeightFraction = 0.008
-        request.textRecognitionOptions.customWords = ocrCustomWords
+        let normalized = grid.map { row in
+            row.count >= maxCols ? row : row + [String](repeating: "", count: maxCols - row.count)
+        }
+        let headerScan = min(4, normalized.count)
+        var splitCounts = [Int](repeating: 1, count: maxCols)
 
-        let observations = try await request.perform(on: cgImage, orientation: orientation)
-        let tables = observations.flatMap { $0.document.tables }
-        guard !tables.isEmpty else { return nil }
-
-        // 优先选择列数 >= 5 且单元格总数最多的主排班表
-        let sortedTables = tables.sorted { lhs, rhs in
-            let lhsHasWeekCols = lhs.columns.count >= 5
-            let rhsHasWeekCols = rhs.columns.count >= 5
-            if lhsHasWeekCols != rhsHasWeekCols { return lhsHasWeekCols }
-            return (lhs.rows.count * lhs.columns.count) > (rhs.rows.count * rhs.columns.count)
+        for col in 0..<maxCols {
+            for r in 0..<headerScan {
+                let cell = normalized[r][col]
+                let wTokens = countWeekdayTokens(in: cell)
+                let dTokens = countDateTokens(in: cell)
+                let needed = max(wTokens, dTokens)
+                if needed >= 2 && needed > splitCounts[col] {
+                    splitCounts[col] = needed
+                }
+            }
         }
 
-        for table in sortedTables {
-            let rowCount = table.rows.count
-            let colCount = table.columns.count
-            guard rowCount >= 2, colCount >= 2 else { continue }
+        guard splitCounts.contains(where: { $0 >= 2 }) else {
+            return normalized
+        }
 
-            var grid = [[String]](repeating: [String](repeating: "", count: colCount), count: rowCount)
-
-            for r in 0..<rowCount {
-                for c in 0..<colCount {
-                    guard let cell = table.cell(row: r, col: c),
-                          cell.rowRange.lowerBound == r,
-                          cell.columnRange.lowerBound == c else {
-                        continue
-                    }
-
-                    let transcript = cell.content.text.transcript
-                    if cell.rowRange.count > 1 && cell.columnRange.count == 1 {
-                        let lines = transcript
-                            .components(separatedBy: .newlines)
-                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                            .filter { !$0.isEmpty }
-                        if lines.count == cell.rowRange.count {
-                            for (offset, lineText) in lines.enumerated() where (r + offset) < rowCount {
-                                grid[r + offset][c] = normalizeCellText(lineText)
-                            }
-                        } else {
-                            let compact = transcript.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: " ", with: "")
-                            let tokens = splitMergedShiftTokens(compact)
-                            if tokens.count == cell.rowRange.count {
-                                for (offset, tok) in tokens.enumerated() where (r + offset) < rowCount {
-                                    grid[r + offset][c] = tok
-                                }
-                            } else {
-                                grid[r][c] = normalizeCellText(transcript)
-                            }
-                        }
-                    } else if cell.columnRange.count > 1 && cell.rowRange.count == 1 {
-                        let cleaned = normalizeCellText(transcript)
-                        let tokens = splitMergedShiftTokens(cleaned)
-                        if tokens.count == cell.columnRange.count {
-                            for (offset, tok) in tokens.enumerated() where (c + offset) < colCount {
-                                grid[r][c + offset] = tok
-                            }
-                        } else {
-                            grid[r][c] = cleaned
-                        }
+        return normalized.map { row in
+            var newRow: [String] = []
+            for col in 0..<maxCols {
+                let k = splitCounts[col]
+                let cell = row[col].trimmingCharacters(in: .whitespacesAndNewlines)
+                if k <= 1 {
+                    newRow.append(cell)
+                    continue
+                }
+                let wsParts = cell.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                if wsParts.count == k {
+                    newRow.append(contentsOf: wsParts)
+                } else {
+                    let shiftParts = splitMergedShiftTokens(cell)
+                    if shiftParts.count == k {
+                        newRow.append(contentsOf: shiftParts)
+                    } else if wsParts.count >= 2 {
+                        let padded = Array(wsParts.prefix(k)) + [String](repeating: "", count: max(0, k - wsParts.count))
+                        newRow.append(contentsOf: padded)
                     } else {
-                        grid[r][c] = normalizeCellText(transcript)
+                        newRow.append(cell)
+                        newRow.append(contentsOf: [String](repeating: "", count: k - 1))
                     }
                 }
             }
-
-            let nonEmptyGrid = grid.filter { row in row.contains { !$0.isEmpty } }
-
-            // 质量检查：如果数据格仍大量出现多个班次粘连（如“正-分处方早八点半”），放弃本表让 Layer 3 处理
-            let mergedCellCount = nonEmptyGrid.dropFirst(min(nonEmptyGrid.count, 2)).reduce(0) { total, row in
-                total + row.filter { splitMergedShiftTokens($0).count >= 2 }.count
-            }
-            if mergedCellCount >= 2 { continue }
-
-            let parsed = parseTableGrid(nonEmptyGrid, category: category, weekStartDate: weekStartDate)
-            if !parsed.drafts.isEmpty {
-                let tsv = formatGridAsTSV(nonEmptyGrid)
-                let personCount = Set(parsed.drafts.map(\.personName)).count
-                return ScheduleParseResult(
-                    drafts: parsed.drafts,
-                    rawRecognizedTable: tsv,
-                    detectedWeekStart: parsed.detectedWeekStart,
-                    recognitionMethod: "Vision 表格结构识别",
-                    personCount: personCount
-                )
-            }
+            return newRow
         }
-        return nil
     }
-    #endif
 
-    // MARK: Layer 3 — 通用二维坐标识别 + 多单元格拆分 + 列锚点对齐
+    private static func countWeekdayTokens(in text: String) -> Int {
+        let pattern = #"星期[一二三四五六日天]|周[一二三四五六日天]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return 0 }
+        return regex.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
+    }
+
+    private static func countDateTokens(in text: String) -> Int {
+        let cleaned = text.replacingOccurrences(
+            of: #"\s*([/\-\.年月日])\s*"#,
+            with: "$1",
+            options: .regularExpression
+        )
+        let fullPattern = #"\d{4}[/\-年\.]\d{1,2}[/\-月\.]\d{1,2}"#
+        if let regex = try? NSRegularExpression(pattern: fullPattern) {
+            let count = regex.numberOfMatches(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned))
+            if count >= 2 { return count }
+        }
+        let shortPattern = #"(?<!\d)\d{1,2}[/\-月\.]\d{1,2}(?!\d)"#
+        if let regex = try? NSRegularExpression(pattern: shortPattern) {
+            return regex.numberOfMatches(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned))
+        }
+        return 0
+    }
+
+    // MARK: Layer 2 — 无明显框线时的通用二维坐标识别 + 列锚点对齐
 
     private struct OCRBox {
         let text: String
@@ -841,7 +1179,7 @@ enum ScheduleParserService {
             request.recognitionLevel = .accurate
             request.recognitionLanguages = ["zh-Hans", "en-US"]
             request.usesLanguageCorrection = true
-            request.minimumTextHeight = 0.008
+            request.minimumTextHeight = 0.006
             request.customWords = ocrCustomWords
 
             let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
@@ -853,7 +1191,7 @@ enum ScheduleParserService {
         }
     }
 
-    /// 如果 Vision 把横向多个单元格合并为同一条观察结果，按词元精准拆分为独立单元格框（支持无空格粘连班次词元）
+    /// 如果 Vision 把横向多个单元格合并为同一条观察结果，按词元精准拆分为独立单元格框
     private static func splitCandidateIntoBoxes(
         candidate: VNRecognizedText,
         fallbackRect: CGRect
@@ -944,7 +1282,6 @@ enum ScheduleParserService {
             }
         }
 
-        // 回退：当整行宽度较大但 Vision 未给出分字坐标时，按字符位置比例切分 X 区间
         if fallbackRect.width > 0.16 || forcedSplit {
             let totalUTF16 = max(str.utf16.count, 1)
             return zip(tokens, effectiveRanges).map { token, range in
@@ -1001,7 +1338,6 @@ enum ScheduleParserService {
         let heights = boxes.map(\.height).sorted()
         let medianHeight = min(max(heights[heights.count / 2], 0.006), 0.06)
 
-        // 1. 自适应视觉行聚类（结合垂直重叠与中心线距离）
         let sortedY = boxes.sorted { $0.midY < $1.midY }
         var visualLines: [[OCRBox]] = []
 
@@ -1023,15 +1359,12 @@ enum ScheduleParserService {
             visualLines.append([box])
         }
 
-        // 2. 基于表头星期/日期探测全局列中心坐标
         let (columnCenters, headerEndLineIdx, firstDayColIdx) = discoverColumnCenters(in: visualLines)
         guard !columnCenters.isEmpty else {
             return visualLines.map { $0.map(\.text) }
         }
 
         let colCount = columnCenters.count
-
-        // 3. 将每个视觉行的框精准落位到固定列槽（保留空单元格，绝不左移错位）
         var rawGrid: [[String]] = []
         var lineBounds: [(minY: CGFloat, maxY: CGFloat)] = []
         var isHeaderFlags: [Bool] = []
@@ -1049,7 +1382,6 @@ enum ScheduleParserService {
             isHeaderFlags.append(headerEndLineIdx.map { lineIdx <= $0 } ?? false)
         }
 
-        // 4. 合并单元格内换行文字（如 “摆药-\n艾办” 跨成两行，左列姓名槽为空）
         var mergedGrid: [[String]] = []
         var mergedRowMaxYs: [CGFloat] = []
 
@@ -1090,6 +1422,7 @@ enum ScheduleParserService {
         in visualLines: [[OCRBox]]
     ) -> (centers: [CGFloat], headerEndLineIdx: Int?, firstDayColIdx: Int) {
         let searchLimit = min(visualLines.count, 8)
+        let cal = Calendar.mondayFirst
         var daySlotXs: [Int: [CGFloat]] = [:]
         var matchedHeaderLines: [Int] = []
 
@@ -1104,40 +1437,25 @@ enum ScheduleParserService {
                 }
             }
 
+            let datePairs: [(slot: Int, x: CGFloat)] = line.compactMap { box in
+                guard let date = extractMonthDayDate(from: box.text, reference: .now) else { return nil }
+                let weekday = cal.component(.weekday, from: date)
+                let slot = (weekday - 2 + 7) % 7
+                return (slot, box.midX)
+            }
+
             if lineDaySlots.count >= 3 {
                 matchedHeaderLines.append(lineIdx)
                 for item in lineDaySlots {
                     daySlotXs[item.slot, default: []].append(item.x)
                 }
-            } else if !matchedHeaderLines.isEmpty,
-                      let lastHeader = matchedHeaderLines.last,
-                      lineIdx - lastHeader == 1 {
-                // 相邻日期副表头行（如第一行 周一~周日，第二行 12/7~12/13）
-                let dateBoxes = line.filter { extractMonthDayDate(from: $0.text, reference: .now) != nil }
-                if dateBoxes.count >= 3 {
+            }
+            if datePairs.count >= 3 {
+                if !matchedHeaderLines.contains(lineIdx) {
                     matchedHeaderLines.append(lineIdx)
-                    let observedMeans = daySlotXs.mapValues { xs in xs.reduce(0, +) / CGFloat(xs.count) }
-                    for dBox in dateBoxes {
-                        if let bestSlot = observedMeans.min(by: { abs($0.value - dBox.midX) < abs($1.value - dBox.midX) }),
-                           abs(bestSlot.value - dBox.midX) < 0.08 {
-                            daySlotXs[bestSlot.key, default: []].append(dBox.midX)
-                        }
-                    }
                 }
-            } else if matchedHeaderLines.isEmpty {
-                // 纯日期表头行（如仅有 12/7 ~ 12/13，没有“周一~周日”文字）
-                let cal = Calendar.mondayFirst
-                let datePairs: [(slot: Int, x: CGFloat)] = line.compactMap { box in
-                    guard let date = extractMonthDayDate(from: box.text, reference: .now) else { return nil }
-                    let weekday = cal.component(.weekday, from: date)
-                    let slot = (weekday - 2 + 7) % 7
-                    return (slot, box.midX)
-                }
-                if datePairs.count >= 4 {
-                    matchedHeaderLines.append(lineIdx)
-                    for item in datePairs {
-                        daySlotXs[item.slot, default: []].append(item.x)
-                    }
+                for item in datePairs {
+                    daySlotXs[item.slot, default: []].append(item.x)
                 }
             }
         }
@@ -1145,7 +1463,8 @@ enum ScheduleParserService {
         if daySlotXs.count >= 4 {
             var observedCenters: [Int: CGFloat] = [:]
             for (slot, xs) in daySlotXs {
-                observedCenters[slot] = xs.reduce(0, +) / CGFloat(xs.count)
+                let sorted = xs.sorted()
+                observedCenters[slot] = sorted[sorted.count / 2]
             }
 
             let orderedSlots = observedCenters.keys.sorted()
@@ -1168,7 +1487,7 @@ enum ScheduleParserService {
             let x0 = anchors.isEmpty ? 0.25 : anchors[anchors.count / 2]
 
             let dayCenters = (0...6).map { slot -> CGFloat in
-                if let exact = observedCenters[slot] {
+                if let exact = observedCenters[slot], abs(exact - (x0 + CGFloat(slot) * step)) <= step * 0.28 {
                     return exact
                 }
                 return x0 + CGFloat(slot) * step
@@ -1184,7 +1503,6 @@ enum ScheduleParserService {
             return (centers, matchedHeaderLines.max(), leftCenters.count)
         }
 
-        // 回退：表头被裁剪或非标准格式时，对所有窄单元格 X 坐标聚类出列锚点
         let narrowBoxes = visualLines.flatMap { $0 }.filter { $0.width < 0.45 }
         let widths = narrowBoxes.map(\.width).sorted()
         let medianWidth = widths.isEmpty ? 0.08 : widths[widths.count / 2]
@@ -1231,7 +1549,6 @@ enum ScheduleParserService {
 
     // MARK: - 2. 文本 / CSV / 制表符 & 网格统一解析
 
-    /// 解析从 Excel / 微信 / OCR 获得的二维排班表文本
     static func parseTableText(
         _ text: String,
         category: StaffCategory,
@@ -1247,7 +1564,7 @@ enum ScheduleParserService {
         return parseTableGrid(grid, category: category, weekStartDate: weekStartDate).drafts
     }
 
-    /// 核心二维网格解析：支持前置序号/分组列、双行表头（星期+日期）、空单元格保留、跨年周日期
+    /// 核心二维网格解析：支持前置序号/分组列、双行表头（星期+4位年份/月日日期）、多数表决列锚定、空单元格保留、跨年周日期
     static func parseTableGrid(
         _ grid: [[String]],
         category: StaffCategory,
@@ -1269,7 +1586,7 @@ enum ScheduleParserService {
             return row + [String](repeating: "", count: maxCols - row.count)
         }
 
-        // 1. 探测表头行（支持单行表头或“星期行 + 日期行”双行表头）
+        // 1. 探测表头行（支持单行表头或“日期行 + 星期行”双行表头）
         let scanRowsCount = min(normalizedGrid.count, 6)
         var headerRowIndices: [Int] = []
         for idx in 0..<scanRowsCount {
@@ -1280,7 +1597,7 @@ enum ScheduleParserService {
 
         let dataStartIndex = (headerRowIndices.max().map { $0 + 1 }) ?? 0
 
-        // 2. 建立列索引 -> 日期映射
+        // 2. 基于表头星期与日期的多数表决锁定列索引 -> 日期映射
         var dayColumnMap: [Int: Date] = [:]
         var detectedWeekStart: Date?
 
@@ -1294,7 +1611,6 @@ enum ScheduleParserService {
             detectedWeekStart = detectedStart
         }
 
-        // 若未检测到明确表头日期，按非空首列推断星期列（常见 8 列：姓名+7天 或 9列：序号+姓名+7天）
         if dayColumnMap.isEmpty {
             let assumedFirstDayCol = maxCols >= 9 ? 2 : 1
             let dayCols = Array(assumedFirstDayCol..<min(maxCols, assumedFirstDayCol + 7))
@@ -1328,7 +1644,6 @@ enum ScheduleParserService {
             let cleanedName = cleanPersonName(rawName)
             if cleanedName.isEmpty || isNonPersonRow(cleanedName) { continue }
 
-            // 若这一行几乎全是标题/说明文本而无任何有效列数据，跳过
             let dayTexts = sortedDayColumns.map { col -> String in
                 col < row.count ? row[col].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             }
@@ -1378,13 +1693,16 @@ enum ScheduleParserService {
     }
 
     private static let orderedShiftSplitTokens: [String] = [
+        "摆药-艾办+夜辅", "摆药－艾办＋夜辅",
+        "正1+夜辅", "正2+夜辅", "正3+夜辅",
         "正-分处方", "正－分处方", "正一分处方", "正分处方",
+        "正-做报表", "正3-点机器",
         "摆药-艾办", "摆药－艾办", "摆药一艾办", "摆药艾办",
         "加药-住院", "加药－住院", "加药一住院", "加药住院",
         "01机-住院", "01机－住院", "01机一住院", "01机住院",
         "早八点半",
         "夜辅1", "夜辅2", "夜辅",
-        "调配", "调休", "公休", "年假", "请假",
+        "计生假", "调配", "补休", "调休", "公休", "年假", "请假", "产假", "培训",
         "早班", "中班", "夜班",
         "正1", "正2", "正3", "正4",
         "中1", "中2", "中3",
@@ -1392,10 +1710,12 @@ enum ScheduleParserService {
     ]
 
     private static let knownCompoundShiftCodes: Set<String> = [
+        "正1+夜辅", "正2+夜辅", "正3+夜辅", "摆药-艾办+夜辅",
         "正-分处方", "正－分处方", "正一分处方", "正分处方",
+        "正-做报表", "正3-点机器",
         "早八点半", "早班", "中班", "夜班",
         "摆药-艾办", "加药-住院", "01机-住院",
-        "调配", "调休", "公休", "年假", "请假",
+        "计生假", "调配", "补休", "调休", "公休", "年假", "请假", "产假", "培训",
         "夜辅", "夜辅1", "夜辅2"
     ]
 
@@ -1445,8 +1765,8 @@ enum ScheduleParserService {
         if a.isEmpty { return b }
         if b.isEmpty { return a }
 
-        // 仅在明确的连字符折行或已知复合班型词组拆分时无空格拼接，防止把相邻单元格或上下行误粘成“正休休休”
-        if a.hasSuffix("-") || a.hasSuffix("－") || b.hasPrefix("-") || b.hasPrefix("－") {
+        if a.hasSuffix("-") || a.hasSuffix("－") || b.hasPrefix("-") || b.hasPrefix("－")
+            || a.hasSuffix("+") || a.hasSuffix("＋") || b.hasPrefix("+") || b.hasPrefix("＋") {
             return a + b
         }
         let combinedNoSpace = a + b
@@ -1456,6 +1776,9 @@ enum ScheduleParserService {
         if ["正", "中", "夜", "夜辅"].contains(a),
            b.count == 1,
            ["1", "2", "3", "4", "班", "辅"].contains(b) {
+            return combinedNoSpace
+        }
+        if ShiftType.parse(from: combinedNoSpace).0 != .custom && weekdayOffset(from: a) == nil {
             return combinedNoSpace
         }
         return "\(a) \(b)"
@@ -1484,7 +1807,11 @@ enum ScheduleParserService {
         let trimmed = firstCell.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return true }
         if trimmed.allSatisfy({ $0.isNumber || $0 == "." || $0 == "、" }) { return true }
-        let skip = ["合计", "总计", "备注", "说明", "制表", "审核", "日期", "星期", "班次", "人数", "统计", "签字"]
+        let skip = [
+            "合计", "总计", "备注", "说明", "制表", "审核", "日期", "星期",
+            "班次", "人数", "统计", "签字", "盘点", "元旦", "春节", "清明",
+            "五一", "端午", "中秋", "国庆", "节假", "排班表"
+        ]
         return skip.contains { trimmed.contains($0) }
     }
 
@@ -1493,7 +1820,6 @@ enum ScheduleParserService {
             .union(.whitespacesAndNewlines)
         var text = raw.trimmingCharacters(in: noiseSet)
         guard !text.isEmpty else { return "" }
-        // 去掉姓名开头可能黏连的序号前缀（如 "1.张三"、"02、李四"、"3 王五"）
         let pattern = #"^\d{1,2}[\.\、\s]+(.+)$"#
         if let regex = try? NSRegularExpression(pattern: pattern),
            let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
@@ -1512,7 +1838,6 @@ enum ScheduleParserService {
         if firstDayCol <= 0 { return 0 }
         if firstDayCol == 1 { return 0 }
 
-        // 1. 优先根据表头文字精确匹配姓名列
         let nameHeaders = ["姓名", "人员", "名字", "员工", "药师", "护士", "name"]
         for rIdx in headerIndices where rIdx < grid.count {
             for cIdx in 0..<min(firstDayCol, grid[rIdx].count) {
@@ -1523,7 +1848,6 @@ enum ScheduleParserService {
             }
         }
 
-        // 2. 无明确姓名表头时，按数据行特征评分（惩罚纯数字序号列与高重复分组列）
         let ignoreHeaders = ["序号", "编号", "no", "id", "组别", "分组", "部门", "岗位", "职务", "备注"]
         var bestCol = firstDayCol - 1
         var bestScore = Int.min
@@ -1562,6 +1886,7 @@ enum ScheduleParserService {
         return bestCol
     }
 
+    /// 多数表决锁定“周一”所在列索引及周一起始日期，彻底消除因单个日期/星期误识导致整周左右偏移 1 天
     private static func resolveHeaderColumnDates(
         grid: [[String]],
         headerIndices: [Int],
@@ -1571,7 +1896,6 @@ enum ScheduleParserService {
         let colCount = grid.first?.count ?? 0
         guard colCount > 0 else { return ([:], nil) }
 
-        // 先收集表头各列中的明确日期（如 12/7、12月7日）及星期偏移
         var explicitDatesByCol: [Int: Date] = [:]
         var weekdayOffsetsByCol: [Int: Int] = [:]
 
@@ -1593,58 +1917,77 @@ enum ScheduleParserService {
             }
         }
 
-        // 若有明确日期，计算准确的周一起始日期并推算整周
-        var resolvedWeekStart = fallbackStart
-        var detectedStart: Date?
-        if let firstCol = explicitDatesByCol.keys.sorted().first,
-           let firstDate = explicitDatesByCol[firstCol] {
-            if let wd = weekdayOffsetsByCol[firstCol] {
-                let monday = calendar.date(byAdding: .day, value: -wd, to: firstDate) ?? calendar.startOfMondayWeek(for: firstDate)
-                resolvedWeekStart = calendar.startOfDay(for: monday)
-            } else {
-                resolvedWeekStart = calendar.startOfMondayWeek(for: firstDate)
+        // 综合星期与日期的 (colIdx, slot 0...6) 投票计算 mondayCol
+        var votes: [Int: (total: Int, dateVotes: Int)] = [:]
+        for (col, wd) in weekdayOffsetsByCol {
+            let cand = col - wd
+            var cur = votes[cand] ?? (0, 0)
+            cur.total += 1
+            votes[cand] = cur
+        }
+        for (col, date) in explicitDatesByCol {
+            let wd = (calendar.component(.weekday, from: date) - 2 + 7) % 7
+            let cand = col - wd
+            var cur = votes[cand] ?? (0, 0)
+            cur.total += 1
+            cur.dateVotes += 1
+            votes[cand] = cur
+        }
+
+        guard !votes.isEmpty else {
+            return ([:], nil)
+        }
+
+        let bestMondayCol = votes.max { lhs, rhs in
+            if lhs.value.total != rhs.value.total {
+                return lhs.value.total < rhs.value.total
             }
+            if lhs.value.dateVotes != rhs.value.dateVotes {
+                return lhs.value.dateVotes < rhs.value.dateVotes
+            }
+            let lhsValid = lhs.key >= 0 && lhs.key <= max(0, colCount - 7)
+            let rhsValid = rhs.key >= 0 && rhs.key <= max(0, colCount - 7)
+            if lhsValid != rhsValid { return !lhsValid }
+            return lhs.key > rhs.key
+        }!.key
+
+        // 基于与多数票一致的日期推算准确周一起始日期（取中位数避免单格错字带偏整周）
+        var weekStartCandidates: [Date] = []
+        for (col, date) in explicitDatesByCol {
+            let wd = (calendar.component(.weekday, from: date) - 2 + 7) % 7
+            if col - wd == bestMondayCol,
+               let monday = calendar.date(byAdding: .day, value: -wd, to: date) {
+                weekStartCandidates.append(calendar.startOfDay(for: monday))
+            }
+        }
+        if weekStartCandidates.isEmpty {
+            for (_, date) in explicitDatesByCol {
+                weekStartCandidates.append(calendar.startOfMondayWeek(for: date))
+            }
+        }
+
+        let resolvedWeekStart: Date
+        let detectedStart: Date?
+        if !weekStartCandidates.isEmpty {
+            let sorted = weekStartCandidates.sorted()
+            resolvedWeekStart = sorted[sorted.count / 2]
             detectedStart = resolvedWeekStart
+        } else {
+            resolvedWeekStart = fallbackStart
+            detectedStart = nil
         }
 
-        // 综合星期偏移与明确日期构建列映射
+        // 确定性映射连续 7 列 [mondayCol, mondayCol + 6]
         var mapping: [Int: Date] = [:]
-        let allHeaderDayCols = Set(explicitDatesByCol.keys).union(weekdayOffsetsByCol.keys).sorted()
-        guard let minDayCol = allHeaderDayCols.first else {
-            return ([:], detectedStart)
-        }
-
-        for colIdx in minDayCol..<colCount {
-            if let explicit = explicitDatesByCol[colIdx] {
-                mapping[colIdx] = explicit
-            } else if let wd = weekdayOffsetsByCol[colIdx],
-                      let date = calendar.date(byAdding: .day, value: wd, to: resolvedWeekStart) {
+        for offset in 0..<7 {
+            let colIdx = bestMondayCol + offset
+            guard colIdx >= 0 && colIdx < colCount else { continue }
+            if let date = calendar.date(byAdding: .day, value: offset, to: resolvedWeekStart) {
                 mapping[colIdx] = date
             }
         }
 
-        // 若只识别出了部分列（>= 4 列），按列顺序补齐中间缺失的日期
-        if mapping.count >= 4 && mapping.count < 7 {
-            let sortedCols = mapping.keys.sorted()
-            if let firstC = sortedCols.first,
-               let firstD = mapping[firstC] {
-                for offset in 0..<7 {
-                    let targetCol = firstC + offset
-                    if targetCol < colCount, mapping[targetCol] == nil,
-                       let date = calendar.date(byAdding: .day, value: offset, to: firstD) {
-                        mapping[targetCol] = date
-                    }
-                }
-            }
-        }
-
-        // 只保留最多连续 7 个日期列，忽略右侧“合计/备注”列
-        let trimmedKeys = mapping.keys.sorted().prefix(7)
-        var finalMapping: [Int: Date] = [:]
-        for key in trimmedKeys {
-            finalMapping[key] = mapping[key]
-        }
-        return (finalMapping, detectedStart)
+        return (mapping, detectedStart)
     }
 
     private static func weekdayOffset(from text: String, allowStandalone: Bool = false) -> Int? {
@@ -1685,23 +2028,45 @@ enum ScheduleParserService {
             .joined(separator: "\n")
     }
 
-    /// 提取如 "12/7"、"12-07"、"12.7"、"12月7日" 等日期
+    /// 提取如 "2026.12.28"、"2026. 11. 30"、"2027.01.01"、"2026-12-01"、"12/7"、"12-07"、"12.7"、"12月7日" 等日期
     private static func extractMonthDayDate(from text: String, reference: Date) -> Date? {
-        let pattern = #"(\d{1,2})[/\-月\.](\d{1,2})"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let mRange = Range(match.range(at: 1), in: text),
-              let dRange = Range(match.range(at: 2), in: text),
-              let month = Int(text[mRange]),
-              let day = Int(text[dRange]),
+        let cleaned = text.replacingOccurrences(
+            of: #"\s*([/\-\.年月日])\s*"#,
+            with: "$1",
+            options: .regularExpression
+        )
+        let calendar = Calendar.mondayFirst
+
+        // 1. 优先匹配含 4 位完整年份的日期（如 2026.12.28 / 2026.11.30 / 2027.01.01）
+        let fullPattern = #"(\d{4})[/\-年\.](\d{1,2})[/\-月\.](\d{1,2})"#
+        if let regex = try? NSRegularExpression(pattern: fullPattern),
+           let match = regex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)),
+           let yRange = Range(match.range(at: 1), in: cleaned),
+           let mRange = Range(match.range(at: 2), in: cleaned),
+           let dRange = Range(match.range(at: 3), in: cleaned),
+           let year = Int(cleaned[yRange]),
+           let month = Int(cleaned[mRange]),
+           let day = Int(cleaned[dRange]),
+           (2000...2100).contains(year),
+           (1...12).contains(month),
+           (1...31).contains(day) {
+            return calendar.date(from: DateComponents(year: year, month: month, day: day))
+        }
+
+        // 2. 回退匹配无年份月日（严格前后非数字边界，避免把 2026.12 错配成 26.12）
+        let shortPattern = #"(?<!\d)(\d{1,2})[/\-月\.](\d{1,2})(?!\d)"#
+        guard let regex = try? NSRegularExpression(pattern: shortPattern),
+              let match = regex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)),
+              let mRange = Range(match.range(at: 1), in: cleaned),
+              let dRange = Range(match.range(at: 2), in: cleaned),
+              let month = Int(cleaned[mRange]),
+              let day = Int(cleaned[dRange]),
               (1...12).contains(month),
               (1...31).contains(day) else {
             return nil
         }
 
-        let calendar = Calendar.mondayFirst
         let year = calendar.component(.year, from: reference)
-        // 跨年周（如 12/29 - 1/4）：在前一年/当年/后一年中选与所选周最接近的日期
         let candidates = [year - 1, year, year + 1].compactMap {
             calendar.date(from: DateComponents(year: $0, month: month, day: day))
         }
