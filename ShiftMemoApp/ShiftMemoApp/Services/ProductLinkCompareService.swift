@@ -4,6 +4,9 @@ import ImageIO
 #if canImport(UIKit)
 import UIKit
 #endif
+#if canImport(WebKit)
+import WebKit
+#endif
 
 /// 从京东 / 淘宝 / 天猫 / 拼多多分享口令或链接解析出的商品草稿
 struct ImportedProductDraft: Sendable {
@@ -16,6 +19,8 @@ struct ImportedProductDraft: Sendable {
     var currentPrice: Double?
     var coverImageURL: String
     var coverImageData: Data? = nil
+    /// 从商品页面 DOM 提取的主图列表（第 0 项即为商品页第 1 张主图）
+    var galleryImageURLs: [String] = []
     var suggestedGroup: String
     var historicalLowPrice: Double?
     var historicalLowNote: String
@@ -70,13 +75,41 @@ enum ProductLinkCompareService {
         let sku = canonical.sku
         let canonicalURL = canonical.url
 
-        // Step C: 从页面 HTML 解析 OpenGraph / Twitter / JSON-LD / CDN 图片与价格
+        // Step C: 先从静态 HTML 提取 OpenGraph / JSON-LD 候选信息
+        var galleryCandidates: [String] = []
         if !pageHTML.isEmpty && !looksLikeVerificationPage(pageHTML) {
             let meta = extractMetadata(from: pageHTML)
             fetchedTitle = meta.title
             fetchedImage = meta.imageURL
+            if !fetchedImage.isEmpty {
+                galleryCandidates.append(upgradeProductImageResolution(fetchedImage))
+            }
             fetchedPrice = meta.price
         }
+
+        // Step C2: 离屏 WKWebView DOM 渲染抓首图（解决京东/淘宝 JS 渲染轮播抓不到主图的问题）
+        #if canImport(WebKit) && canImport(UIKit)
+        let webTarget = resolvedURLString.isEmpty ? canonicalURL : resolvedURLString
+        if !webTarget.isEmpty, let targetURL = URL(string: webTarget) {
+            let domResult = await WebDOMProductExtractor.extract(from: targetURL, timeoutSeconds: 4.8)
+            if !domResult.isBlocked {
+                if !domResult.galleryURLs.isEmpty {
+                    let upgraded = domResult.galleryURLs.map { upgradeProductImageResolution($0) }
+                    // DOM 轮播首图优先级最高，置前保证 #0 即为商品页面第 1 张主图
+                    galleryCandidates = deduplicateStrings(upgraded + galleryCandidates)
+                    if let firstDOMImg = galleryCandidates.first {
+                        fetchedImage = firstDOMImg
+                    }
+                }
+                if isGenericTitle(fetchedTitle) && !isGenericTitle(domResult.title) {
+                    fetchedTitle = domResult.title
+                }
+                if let domPrice = domResult.price, domPrice >= 10 {
+                    fetchedPrice = domPrice
+                }
+            }
+        }
+        #endif
 
         var currentPrice = pickMostPlausiblePrice(primary: fetchedPrice, fallback: sharePrice)
 
@@ -116,7 +149,7 @@ enum ProductLinkCompareService {
             finalTitle = ""
         }
 
-        // Step E: 公开好价搜索（提取跨平台历史好价低点 + 备用商品缩略图）
+        // Step E: 公开好价搜索（提取跨平台历史好价低点）
         var historicalLowPrice: Double? = nil
         var historicalLowNote = "点击比价雷达查看完整史低曲线"
         var dealFoundCount = 0
@@ -143,6 +176,18 @@ enum ProductLinkCompareService {
             }
         }
 
+        // Step E2: 若原商品页因淘宝登录墙未能取到任何主图，用商品名查京东公开商品图兜底
+        if galleryCandidates.isEmpty && !searchKeyword.isEmpty {
+            let jdImgs = await fetchJDSearchGalleryImages(keyword: searchKeyword)
+            if !jdImgs.isEmpty {
+                galleryCandidates = deduplicateStrings(jdImgs)
+            }
+        }
+
+        if !dealFallbackImage.isEmpty {
+            galleryCandidates = deduplicateStrings(galleryCandidates + [dealFallbackImage])
+        }
+
         // 若当前仍无有效价格，回退采用好价中位数而非个位数噪点
         if currentPrice == nil, !quotes.isEmpty {
             let sorted = quotes.map(\.price).sorted()
@@ -161,19 +206,16 @@ enum ProductLinkCompareService {
             }
         }
 
-        // Step F: 下载并下采样商品封面图（先试原页图，再试公开好价卡片图）
-        var finalImageURL = fetchedImage
+        // Step F: 默认选择第 1 张商品主图并下载下采样（<=420px JPEG）
+        var finalImageURL = galleryCandidates.first ?? ""
         var coverData: Data? = nil
-        if !fetchedImage.isEmpty {
-            coverData = await downloadCoverThumbnail(urlString: fetchedImage, platform: platform)
-        }
-        if coverData == nil && !dealFallbackImage.isEmpty {
-            coverData = await downloadCoverThumbnail(urlString: dealFallbackImage, platform: .other)
-            if coverData != nil {
-                finalImageURL = dealFallbackImage
+        for candidateURL in galleryCandidates.prefix(4) {
+            let dlPlatform: EcommercePlatform = candidateURL.contains("360buyimg") ? .jd : (candidateURL.contains("alicdn") ? .taobao : platform)
+            if let data = await downloadCoverThumbnail(urlString: candidateURL, platform: dlPlatform) {
+                coverData = data
+                finalImageURL = candidateURL
+                break
             }
-        } else if finalImageURL.isEmpty && !dealFallbackImage.isEmpty {
-            finalImageURL = dealFallbackImage
         }
 
         let dedupedQuotes = deduplicateQuotes(quotes)
@@ -194,7 +236,9 @@ enum ProductLinkCompareService {
             statusParts.append("可打开比价雷达查历史曲线")
         }
         if coverData != nil {
-            statusParts.append("已导入封面图")
+            statusParts.append("已默认选中第1张主图（共\(min(galleryCandidates.count, 4))张可选）")
+        } else {
+            statusParts.append("未能自动抓图，可点「网页点选主图」")
         }
 
         return ImportedProductDraft(
@@ -207,6 +251,7 @@ enum ProductLinkCompareService {
             currentPrice: currentPrice,
             coverImageURL: finalImageURL,
             coverImageData: coverData,
+            galleryImageURLs: Array(galleryCandidates.prefix(6)),
             suggestedGroup: suggestedGroup,
             historicalLowPrice: historicalLowPrice,
             historicalLowNote: historicalLowNote,
@@ -924,4 +969,299 @@ enum ProductLinkCompareService {
             return String(text[range])
         }
     }
+
+    // MARK: - 6. 商品主图高清升级、去重与京东搜索兜底
+
+    static func upgradeProductImageResolution(_ raw: String) -> String {
+        var url = normalizeImageURL(raw)
+        guard !url.isEmpty else { return "" }
+        let lower = url.lowercased()
+
+        // 京东缩略图升级为高清 n1 主图
+        if lower.contains("360buyimg.com") {
+            url = url.replacingOccurrences(of: #"/n[2-9]/"#, with: "/n1/", options: .regularExpression)
+            url = url.replacingOccurrences(of: #"/s\d+x\d+_jfs/"#, with: "/n1/jfs/", options: .regularExpression)
+            url = url.replacingOccurrences(of: "!q70.jpg", with: ".jpg")
+            url = url.replacingOccurrences(of: ".dpg", with: "")
+            url = url.replacingOccurrences(of: ".avif", with: "")
+        }
+
+        // 淘宝/天猫剥离 _100x100.jpg / _.webp 等低清后缀
+        if lower.contains("alicdn.com") {
+            url = url.replacingOccurrences(of: #"_\d{2,4}x\d{2,4}(?:q\d+)?\.(?:jpg|jpeg|png|webp)(?:_\.webp)?$"#, with: "", options: [.regularExpression, .caseInsensitive])
+            url = url.replacingOccurrences(of: #"_\.webp$"#, with: "", options: [.regularExpression, .caseInsensitive])
+            url = url.replacingOccurrences(of: #"\.jpg_\d+x\d+.*$"#, with: ".jpg", options: [.regularExpression, .caseInsensitive])
+        }
+
+        return url
+    }
+
+    private static func deduplicateStrings(_ list: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for item in list {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !seen.contains(trimmed) else { continue }
+            seen.insert(trimmed)
+            out.append(trimmed)
+        }
+        return out
+    }
+
+    /// 当原链接（如淘宝）触发登录墙无法抓取主图时，用商品名在京东公开搜索页提取干净的商品主图作为兜底
+    private static func fetchJDSearchGalleryImages(keyword: String) async -> [String] {
+        guard let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://so.m.jd.com/ware/search.action?keyword=\(encoded)") else {
+            return []
+        }
+
+        #if canImport(WebKit) && canImport(UIKit)
+        let webRes = await WebDOMProductExtractor.extract(from: url, timeoutSeconds: 4.5, isSearchListing: true)
+        if !webRes.isBlocked && !webRes.galleryURLs.isEmpty {
+            return deduplicateStrings(webRes.galleryURLs.map { upgradeProductImageResolution($0) })
+        }
+        #endif
+
+        // 轻量 HTTP 兜底正则提取京东商品图
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5
+        req.setValue(mobileUserAgent, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200 else {
+            return []
+        }
+        let html = decodeHTML(data: data)
+        if looksLikeVerificationPage(html) { return [] }
+        let matches = allMatches(
+            pattern: #"((?:https?:)?//img\d+\.360buyimg\.com/(?:n\d|mobilecms)/[^"'\s\)\\]+\.(?:jpg|jpeg|png|webp))"#,
+            in: html,
+            limit: 8
+        )
+        return deduplicateStrings(matches.map { upgradeProductImageResolution($0) }.filter { isLikelyProductImage($0) })
+    }
 }
+
+// MARK: - 离屏 WKWebView DOM 主图提取器（仅读取正常公开页面 DOM，遇登录/验证墙立即退出）
+
+#if canImport(WebKit) && canImport(UIKit)
+@MainActor
+final class WebDOMProductExtractor: NSObject, WKNavigationDelegate {
+    struct DOMResult: Sendable {
+        var isBlocked: Bool = false
+        var title: String = ""
+        var price: Double? = nil
+        var galleryURLs: [String] = []
+    }
+
+    private var webView: WKWebView?
+    private var continuation: CheckedContinuation<DOMResult, Never>?
+    private var retainedSelf: WebDOMProductExtractor?
+    private var isCompleted: Bool = false
+    private var pollTask: Task<Void, Never>?
+    private let isSearchListing: Bool
+    private let deadline: Date
+
+    private init(timeoutSeconds: Double, isSearchListing: Bool) {
+        self.isSearchListing = isSearchListing
+        self.deadline = Date().addingTimeInterval(timeoutSeconds)
+        super.init()
+    }
+
+    static func extract(
+        from url: URL,
+        timeoutSeconds: Double = 4.8,
+        isSearchListing: Bool = false
+    ) async -> DOMResult {
+        let extractor = WebDOMProductExtractor(timeoutSeconds: timeoutSeconds, isSearchListing: isSearchListing)
+        return await withCheckedContinuation { continuation in
+            extractor.start(url: url, continuation: continuation)
+        }
+    }
+
+    private func start(url: URL, continuation: CheckedContinuation<DOMResult, Never>) {
+        self.continuation = continuation
+        self.retainedSelf = self
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.allowsInlineMediaPlayback = true
+
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+        wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
+        wv.navigationDelegate = self
+        self.webView = wv
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 5.0
+        wv.load(request)
+
+        // 启动轻量轮询，等待 JS 轮播首图渲染完成或超时（绝不绕过验证码/登录）
+        pollTask = Task { @MainActor [weak self] in
+            // 稍等初次加载
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            while let self, !self.isCompleted {
+                let res = await self.inspectCurrentDOM()
+                if res.isBlocked {
+                    self.finish(with: res)
+                    return
+                }
+                if !res.galleryURLs.isEmpty {
+                    // 已捕获到主图列表，直接收工
+                    self.finish(with: res)
+                    return
+                }
+                if Date() >= self.deadline {
+                    self.finish(with: res)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 450_000_000)
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task { @MainActor [weak self] in
+            guard let self, !self.isCompleted else { return }
+            let res = await self.inspectCurrentDOM()
+            if res.isBlocked || !res.galleryURLs.isEmpty {
+                self.finish(with: res)
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        finish(with: DOMResult())
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        finish(with: DOMResult())
+    }
+
+    private func inspectCurrentDOM() async -> DOMResult {
+        guard let wv = webView, !isCompleted else { return DOMResult() }
+
+        let searchModeFlag = isSearchListing ? "true" : "false"
+        let js = """
+        (function() {
+            var href = (location.href || '').toLowerCase();
+            var title = (document.title || '').trim();
+            var bodyText = (document.body ? (document.body.innerText || '') : '').slice(0, 600).toLowerCase();
+            var blockedSignals = ['login.m.taobao', 'login.taobao', 'passport.jd', 'baxia', 'punish', 'captcha', 'verify'];
+            var textSignals = ['滑动验证', '安全验证', '人机验证', '请登录', '访问受限'];
+            for (var i = 0; i < blockedSignals.length; i++) {
+                if (href.indexOf(blockedSignals[i]) !== -1) return JSON.stringify({ blocked: true, urls: [], title: title, price: '' });
+            }
+            if (bodyText.length < 400) {
+                for (var j = 0; j < textSignals.length; j++) {
+                    if (bodyText.indexOf(textSignals[j]) !== -1) return JSON.stringify({ blocked: true, urls: [], title: title, price: '' });
+                }
+            }
+
+            var black = ['sprite', 'favicon', 'avatar', 'icon', 'logo', 'blank.', 'loading', '1x1', 'placeholder', 'badge', 'btn', '.gif', 'base64'];
+            function isGood(u) {
+                if (!u || typeof u !== 'string') return false;
+                var s = u.trim();
+                if (s.indexOf('//') === 0) s = 'https:' + s;
+                if (s.indexOf('http://') !== 0 && s.indexOf('https://') !== 0) return false;
+                var l = s.toLowerCase();
+                for (var k = 0; k < black.length; k++) {
+                    if (l.indexOf(black[k]) !== -1) return false;
+                }
+                return true;
+            }
+            function pickSrc(el) {
+                if (!el) return '';
+                return el.currentSrc || el.getAttribute('src') || el.getAttribute('data-src') || el.getAttribute('data-lazy-img') || el.getAttribute('data-original') || '';
+            }
+
+            var out = [];
+            var seen = {};
+            function add(u) {
+                if (!isGood(u)) return;
+                var s = u.trim();
+                if (s.indexOf('//') === 0) s = 'https:' + s;
+                if (s.indexOf('http://') === 0 && (s.indexOf('360buyimg') !== -1 || s.indexOf('alicdn') !== -1 || s.indexOf('pddpic') !== -1)) {
+                    s = 'https://' + s.slice(7);
+                }
+                if (!seen[s]) { seen[s] = true; out.push(s); }
+            }
+
+            var isSearch = \(searchModeFlag);
+            if (!isSearch) {
+                var prioritySelectors = [
+                    '#firstImg', '#spec-img', '.p-img img', '#slide img',
+                    '.swiper-slide img', '[class*="slider"] img', '[class*="carousel"] img',
+                    '[class*="mainPic"] img', '[class*="PicGallery"] img', '[class*="gallery"] img'
+                ];
+                for (var p = 0; p < prioritySelectors.length; p++) {
+                    var els = document.querySelectorAll(prioritySelectors[p]);
+                    for (var e = 0; e < els.length; e++) {
+                        add(pickSrc(els[e]));
+                        if (out.length >= 6) break;
+                    }
+                    if (out.length >= 6) break;
+                }
+            }
+
+            if (out.length < 4) {
+                var allImgs = document.querySelectorAll('img');
+                for (var m = 0; m < allImgs.length; m++) {
+                    var im = allImgs[m];
+                    var rect = im.getBoundingClientRect ? im.getBoundingClientRect() : { top: 0, width: 0, height: 0 };
+                    var natW = im.naturalWidth || 0;
+                    var u = pickSrc(im);
+                    var looksProductCDN = (u.indexOf('360buyimg.com') !== -1 || u.indexOf('alicdn.com/imgextra') !== -1 || u.indexOf('pddpic.com') !== -1);
+                    if (isSearch) {
+                        if (looksProductCDN && (natW >= 120 || rect.width >= 90)) add(u);
+                    } else {
+                        if (rect.top < 620 && (natW >= 180 || rect.width >= 150 || looksProductCDN)) add(u);
+                    }
+                    if (out.length >= 6) break;
+                }
+            }
+
+            if (!isSearch && out.length === 0) {
+                var og = document.querySelector('meta[property="og:image"]');
+                if (og && og.content) add(og.content);
+            }
+
+            var priceEl = document.querySelector('[class*="price-now"], [class*="jdPrice"], .p-price .price, [class*="finalPrice"], [class*="priceText"], [class*="price"]');
+            var priceTxt = priceEl ? (priceEl.innerText || '') : '';
+            return JSON.stringify({ blocked: false, urls: out.slice(0, 6), title: title, price: priceTxt });
+        })();
+        """
+
+        let raw: Any? = try? await wv.evaluateJavaScript(js)
+        guard let jsonString = raw as? String,
+              let data = jsonString.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return DOMResult()
+        }
+
+        let blocked = (dict["blocked"] as? Bool) ?? false
+        let urls = (dict["urls"] as? [String]) ?? []
+        let title = (dict["title"] as? String) ?? ""
+        let priceTxt = (dict["price"] as? String) ?? ""
+        let parsedPrice = ProductLinkCompareService.extractPrice(from: priceTxt, allowSmallSingleDigit: false)
+
+        return DOMResult(isBlocked: blocked, title: title, price: parsedPrice, galleryURLs: urls)
+    }
+
+    private func finish(with result: DOMResult) {
+        guard !isCompleted else { return }
+        isCompleted = true
+        pollTask?.cancel()
+        pollTask = nil
+        webView?.stopLoading()
+        webView?.navigationDelegate = nil
+        webView = nil
+        let cont = continuation
+        continuation = nil
+        retainedSelf = nil
+        cont?.resume(returning: result)
+    }
+}
+#endif
+

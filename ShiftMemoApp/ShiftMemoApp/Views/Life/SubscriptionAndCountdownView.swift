@@ -15,6 +15,8 @@ struct SubscriptionAndCountdownView: View {
 
     @State private var showingAddSubscription = false
     @State private var showingAddCountdown = false
+    @State private var isWalletFannedOut: Bool = false
+    @State private var walletFanTrigger: Int = 0
     @State private var extractedSubscriptionID: UUID? = nil
     @State private var editingSubscription: SubscriptionItem?
     @State private var editingCountdown: CountdownEvent?
@@ -38,8 +40,10 @@ struct SubscriptionAndCountdownView: View {
                     subscriptionSummaryCard
 
                     sectionHeader(
-                        title: "缝线皮革卡包",
-                        subtitle: expiringSoonCount > 0 ? "\(expiringSoonCount) 张即将到期已自动探头" : "轻点任意金属卡抽出续费",
+                        title: "真皮金属卡包",
+                        subtitle: isWalletFannedOut
+                            ? "已弹开展示全部芯片卡 · 轻点皮袋收回"
+                            : (expiringSoonCount > 0 ? "\(expiringSoonCount) 张临期亮灯 · 点皮袋弹卡 / 点卡管理" : "轻点棕色皮袋弹出全部卡片"),
                         actionTitle: "新增订阅"
                     ) {
                         showingAddSubscription = true
@@ -111,81 +115,173 @@ struct SubscriptionAndCountdownView: View {
             }
             .sensoryFeedback(.success, trigger: renewFeedbackTrigger)
             .sensoryFeedback(.impact(weight: .light), trigger: cardTapTrigger)
+            .sensoryFeedback(.impact(weight: .medium), trigger: walletFanTrigger)
         }
     }
 
-    // MARK: - Option A：纯缝线皮革卡包与抽拉式拉丝金属订阅卡
+    // MARK: - Option A 深度写实：荔枝纹真皮卡槽 + 全彩放射拉丝芯片卡 + 触控隔绝扇形弹卡
 
     private var leatherSubscriptionWallet: some View {
-        let cardSpacing: CGFloat = 54
-        let cardHeight: CGFloat = 104
-        let topPadding: CGFloat = extractedSubscriptionID != nil ? 44 : 22
-        let deckHeight = max(cardHeight + 24, CGFloat(max(subscriptions.count - 1, 0)) * cardSpacing + cardHeight + topPadding)
-        let pocketHeight: CGFloat = 112
+        let count = subscriptions.count
+        let cardHeight: CGFloat = 148
+        let pocketHeight: CGFloat = 128
+        let stackedSpacing: CGFloat = 48
+        let fannedSpacing: CGFloat = 82
+        let spacing: CGFloat = isWalletFannedOut ? fannedSpacing : stackedSpacing
+        let topClearance: CGFloat = extractedSubscriptionID != nil ? 44 : (isWalletFannedOut ? 26 : 16)
+        // 确保最后一张（最前排）的顶部 48pt 以上完全露在棕色皮袋上方，第一张同样完整露头
+        let frontCardVisibleAbovePocket: CGFloat = isWalletFannedOut ? 112 : 66
+        let cardsStackHeight = CGFloat(max(count - 1, 0)) * spacing + cardHeight
+        let walletBodyHeight = max(pocketHeight + 136, topClearance + CGFloat(max(count - 1, 0)) * spacing + frontCardVisibleAbovePocket + pocketHeight)
+        let pocketShape = StitchedLeatherPocketShape(cornerRadius: 24, notchWidth: 96, notchDepth: 20)
+        let leatherTex = colorScheme == .dark ? "tex_dark_leather" : "tex_saddle_leather"
 
         return VStack(spacing: 12) {
             ZStack(alignment: .bottom) {
-                // 卡包内衬背板
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: colorScheme == .dark
-                                ? [Color(red: 0.14, green: 0.11, blue: 0.09), Color(red: 0.09, green: 0.07, blue: 0.06)]
-                                : [Color(red: 0.56, green: 0.39, blue: 0.25), Color(red: 0.44, green: 0.29, blue: 0.18)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .frame(height: deckHeight + 34)
-                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.40 : 0.16), radius: 12, x: 0, y: 6)
+                // 1. 卡包后背真皮与多层侧卡槽肋条
+                ZStack {
+                    RoundedRectangle(cornerRadius: 26, style: .continuous)
+                        .fill(LinearGradient(colors: [AppTheme.leatherTop, AppTheme.leatherBottom], startPoint: .top, endPoint: .bottom))
+                        .overlay {
+                            Image(leatherTex)
+                                .resizable()
+                                .scaledToFill()
+                                .opacity(colorScheme == .dark ? 0.88 : 0.94)
+                                .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                                .strokeBorder(
+                                    Color(red: 0.16, green: 0.09, blue: 0.04).opacity(colorScheme == .dark ? 0.72 : 0.45),
+                                    lineWidth: 2.0
+                                )
+                        }
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.50 : 0.24), radius: 14, x: 0, y: 8)
 
-                // 堆叠拉丝金属卡组
+                    // 深色卡包内腔暗槽阴影
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.black.opacity(0.62), Color.black.opacity(0.28)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .padding(.horizontal, 14)
+                        .padding(.top, 16)
+                        .padding(.bottom, 22)
+
+                    // 两侧多层真皮卡槽压线肋条
+                    HStack {
+                        walletSideSlotRibs(count: min(max(count, 3), 5))
+                        Spacer()
+                        walletSideSlotRibs(count: min(max(count, 3), 5))
+                    }
+                    .padding(.horizontal, 5)
+                    .padding(.bottom, pocketHeight - 16)
+                    .padding(.top, 46)
+                }
+                .frame(height: walletBodyHeight - 28)
+                .allowsHitTesting(false)
+
+                // 2. 全彩阳极氧化金属卡堆叠区（按 idx 升序从后往前排列，每张露头 >= 48pt）
                 ZStack(alignment: .top) {
                     ForEach(Array(subscriptions.enumerated()), id: \.element.id) { idx, sub in
                         let isExtracted = extractedSubscriptionID == sub.id
                         let isPeeking = sub.daysUntilRenewal <= 7
-                        let baseOffsetY = CGFloat(idx) * cardSpacing
-                        let extraLift: CGFloat = isExtracted ? -34 : (isPeeking ? -16 : 0)
+                        let baseY = topClearance + CGFloat(idx) * spacing
+                        let extraLift: CGFloat = isExtracted ? -32 : (isWalletFannedOut ? -8 : (isPeeking ? -6 : 0))
+                        let fanTilt: Double = isWalletFannedOut ? Double(idx - max(count - 1, 0) / 2) * 0.65 : 0
 
-                        metalSubscriptionCard(sub, isExtracted: isExtracted, isPeeking: isPeeking)
-                            .frame(height: cardHeight)
-                            .padding(.horizontal, 14)
-                            .offset(y: max(-10, baseOffsetY + topPadding + extraLift))
-                            .scaleEffect(isExtracted ? 1.02 : 1.0)
-                            .zIndex(isExtracted ? 50 : Double(idx))
-                            .onTapGesture {
-                                cardTapTrigger += 1
-                                withAnimation(AppMotion.responsive(.snappy(duration: 0.36, extraBounce: 0.06), reduceMotion: reduceMotion)) {
-                                    extractedSubscriptionID = isExtracted ? nil : sub.id
-                                }
+                        metalSubscriptionCard(
+                            sub,
+                            index: idx,
+                            isExtracted: isExtracted,
+                            isPeeking: isPeeking,
+                            isFannedOut: isWalletFannedOut
+                        )
+                        .frame(height: cardHeight)
+                        .padding(.horizontal, 17)
+                        .contentShape(
+                            // 隔绝优化：未抽出/未弹开时仅卡片上半露头可点击，防止穿透到前袋真皮下方误触
+                            TopStripHitShape(height: (isExtracted || isWalletFannedOut) ? cardHeight : stackedSpacing + 8)
+                        )
+                        .offset(y: max(0, baseY + extraLift))
+                        .rotationEffect(.degrees(fanTilt))
+                        .scaleEffect(isExtracted ? 1.025 : 1.0)
+                        .zIndex(isExtracted ? 80 : Double(idx + 1))
+                        .onTapGesture {
+                            cardTapTrigger += 1
+                            withAnimation(AppMotion.responsive(.spring(response: 0.36, dampingFraction: 0.74), reduceMotion: reduceMotion)) {
+                                extractedSubscriptionID = isExtracted ? nil : sub.id
                             }
+                        }
+                        .animation(
+                            reduceMotion
+                                ? AppMotion.reduced
+                                : .spring(response: 0.44, dampingFraction: 0.72).delay(Double(idx) * 0.032),
+                            value: isWalletFannedOut
+                        )
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: deckHeight + 24, alignment: .top)
+                .frame(maxWidth: .infinity, maxHeight: max(walletBodyHeight, cardsStackHeight + topClearance), alignment: .top)
+                .zIndex(10)
 
-                // 前袋缝线皮革口袋（覆盖最下缘形成真实插入感）
-                VStack {
-                    Spacer()
-                    ZStack(alignment: .bottom) {
-                        StitchedLeatherSurface(cornerRadius: 22, notchWidth: 96, notchDepth: 18)
-                            .frame(height: pocketHeight)
+                // 3. 前袋真皮口袋（独立 zIndex 100 实体命中隔绝，轻点棕色皮包弹开/收回全部卡片）
+                ZStack(alignment: .bottom) {
+                    StitchedLeatherSurface(cornerRadius: 24, notchWidth: 96, notchDepth: 20)
+                        .frame(height: pocketHeight)
+
+                    // 压印皮包铭文与互动提示
+                    VStack(spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: isWalletFannedOut ? "chevron.compact.down" : "chevron.compact.up")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(AppTheme.leatherStitch.opacity(0.9))
+                            Text(isWalletFannedOut ? "轻点皮袋收回卡组" : "轻点皮袋弹出全部卡片")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(AppTheme.leatherStitch)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule()
+                                .fill(Color.black.opacity(colorScheme == .dark ? 0.32 : 0.16))
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7))
+                        )
 
                         HStack {
                             Text("KYLE WALLET")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(AppTheme.leatherStitch)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(AppTheme.leatherStitch.opacity(0.88))
+                                .shadow(color: Color.black.opacity(0.4), radius: 0.5, y: 1)
                             Spacer()
-                            Text("共 \(subscriptions.count) 张订阅卡")
-                                .font(.system(size: 10, weight: .medium).monospacedDigit())
-                                .foregroundStyle(AppTheme.leatherStitch)
+                            Text("共 \(count) 张订阅卡")
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(AppTheme.leatherStitch.opacity(0.88))
+                                .shadow(color: Color.black.opacity(0.4), radius: 0.5, y: 1)
                         }
-                        .padding(.horizontal, 22)
-                        .padding(.bottom, 16)
+                    }
+                    .padding(.horizontal, 22)
+                    .padding(.bottom, 16)
+                    .allowsHitTesting(false)
+                }
+                .frame(height: pocketHeight)
+                .contentShape(pocketShape)
+                .onTapGesture {
+                    walletFanTrigger += 1
+                    withAnimation(AppMotion.responsive(.spring(response: 0.44, dampingFraction: 0.74), reduceMotion: reduceMotion)) {
+                        if isWalletFannedOut {
+                            isWalletFannedOut = false
+                            extractedSubscriptionID = nil
+                        } else {
+                            isWalletFannedOut = true
+                        }
                     }
                 }
-                .frame(height: deckHeight + 34)
-                .allowsHitTesting(false)
+                .zIndex(100)
             }
+            .frame(height: walletBodyHeight, alignment: .bottom)
 
             // 选中卡片抽出后显示的操作托盘
             if let extractedID = extractedSubscriptionID,
@@ -196,70 +292,142 @@ struct SubscriptionAndCountdownView: View {
         }
     }
 
-    private func metalSubscriptionCard(_ sub: SubscriptionItem, isExtracted: Bool, isPeeking: Bool) -> some View {
-        let days = sub.daysUntilRenewal
-        let isUrgent = days <= 1
-        let ledColor: Color = days < 0 || isUrgent ? AppTheme.danger : (isPeeking ? AppTheme.warning : AppTheme.positive)
-
-        return HStack(spacing: 12) {
-            // 左侧品牌色金属竖条
-            Capsule()
-                .fill(sub.palette.color)
-                .frame(width: 4)
-                .padding(.vertical, 6)
-
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(sub.palette.color.opacity(0.16))
-                    .frame(width: 34, height: 34)
-                Image(systemName: sub.iconName)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(sub.palette.color)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(sub.name)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(AppTheme.textPrimary)
-                        .lineLimit(1)
-
-                    // 临期/状态 LED 指示灯
-                    Circle()
-                        .fill(ledColor)
-                        .frame(width: 7, height: 7)
+    private func walletSideSlotRibs(count: Int) -> some View {
+        VStack(spacing: 0) {
+            ForEach(0..<count, id: \.self) { _ in
+                VStack(spacing: 2) {
+                    Rectangle()
+                        .fill(Color.black.opacity(colorScheme == .dark ? 0.55 : 0.34))
+                        .frame(width: 9, height: 2)
+                    Rectangle()
+                        .fill(Color.white.opacity(colorScheme == .dark ? 0.08 : 0.22))
+                        .frame(width: 9, height: 1)
                 }
-
-                Text("下次扣费 \(sub.nextBillingDate.formatted(.dateTime.month().day())) · \(sub.cycle.rawValue)")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(AppTheme.textMuted)
-            }
-
-            Spacer(minLength: 6)
-
-            VStack(alignment: .trailing, spacing: 4) {
-                Text("¥\(Int(sub.price.rounded()))")
-                    .font(.headline.weight(.bold).monospacedDigit())
-                    .foregroundStyle(AppTheme.textPrimary)
-                Text(days < 0 ? "超期 \(-days) 天" : (days == 0 ? "今日到期" : "剩 \(days) 天"))
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(isPeeking ? ledColor : AppTheme.textSecondary)
+                .frame(maxHeight: .infinity)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .frame(width: 10)
+    }
+
+    private func metalSubscriptionCard(
+        _ sub: SubscriptionItem,
+        index: Int,
+        isExtracted: Bool,
+        isPeeking: Bool,
+        isFannedOut: Bool
+    ) -> some View {
+        let days = sub.daysUntilRenewal
+        let isUrgent = days <= 1
+        let useSilver = (index == 0 && sub.palette == .blue) || (index == 0 && sub.name.lowercased().contains("icloud"))
+        let lightText = AnodizedMetalCardSurface.usesLightText(palette: sub.palette, isSilverVariant: useSilver)
+        let primaryText: Color = lightText ? .white : Color(red: 0.14, green: 0.15, blue: 0.17)
+        let secondaryText: Color = lightText ? Color.white.opacity(0.82) : Color(red: 0.28, green: 0.30, blue: 0.34)
+        let ledColor: Color = days < 0 || isUrgent
+            ? Color(red: 1.0, green: 0.32, blue: 0.28)
+            : (isPeeking ? Color(red: 1.0, green: 0.72, blue: 0.20) : Color(red: 0.30, green: 0.90, blue: 0.58))
+        let cycleUnit: String = {
+            switch sub.cycle {
+            case .monthly: return "月"
+            case .quarterly: return "季"
+            case .yearly: return "年"
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 0) {
+            // 顶部 48pt 恒定露头信息栏（叠放时每张卡片包括第一张均清晰可读）
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .fill(lightText ? Color.white.opacity(0.22) : Color.black.opacity(0.08))
+                        .frame(width: 30, height: 30)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .strokeBorder(Color.white.opacity(lightText ? 0.32 : 0.6), lineWidth: 0.8)
+                        )
+                    Image(systemName: sub.iconName)
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(primaryText)
+                }
+
+                HStack(spacing: 6) {
+                    Text(sub.name)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(primaryText)
+                        .lineLimit(1)
+
+                    if isPeeking {
+                        Text(days < 0 ? "超期\(-days)天" : (days == 0 ? "今日到期" : "\(days)天后到期"))
+                            .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                            .foregroundStyle(lightText ? Color(red: 0.20, green: 0.10, blue: 0.0) : Color(red: 0.52, green: 0.12, blue: 0.08))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color(red: 1.0, green: 0.88, blue: 0.56).opacity(0.95)))
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Text("¥\(Int(sub.price.rounded()))/\(cycleUnit)")
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(primaryText)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                // 3D 呼吸 LED 指示灯
+                ZStack {
+                    if isPeeking {
+                        Circle()
+                            .fill(ledColor.opacity(0.45))
+                            .frame(width: 13, height: 13)
+                    }
+                    Circle()
+                        .fill(ledColor)
+                        .frame(width: 7.5, height: 7.5)
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.7), lineWidth: 0.7))
+                        .shadow(color: ledColor.opacity(isPeeking ? 0.9 : 0.4), radius: isPeeking ? 4 : 1.5)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 48)
+
+            // 中下部芯片区（弹卡或抽出时完整展示）
+            Spacer(minLength: 2)
+
+            HStack(alignment: .center, spacing: 10) {
+                GoldEMVChipView(width: 30, height: 22)
+
+                Image(systemName: "wave.3.right")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(secondaryText.opacity(0.8))
+
+                Spacer()
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("下次扣费 \(sub.nextBillingDate.formatted(.dateTime.month().day()))")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(secondaryText)
+                    Text(isExtracted ? "已抽出 · 下方操作" : (isFannedOut ? "轻点抽出管理" : "\(sub.cycle.rawValue)"))
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(primaryText.opacity(0.88))
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 16)
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(
-            BrushedMetalCardSurface(
-                cornerRadius: 14,
-                tintOverlay: isExtracted ? AppTheme.accent : (isPeeking ? ledColor : nil)
+            AnodizedMetalCardSurface(
+                palette: sub.palette,
+                isSilverVariant: useSilver,
+                cornerRadius: 15
             )
         )
         .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14),
-            radius: isExtracted ? 10 : 5,
+            color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.22),
+            radius: isExtracted ? 12 : 6,
             x: 0,
-            y: isExtracted ? 5 : 2
+            y: isExtracted ? 6 : 3
         )
     }
 
@@ -727,3 +895,14 @@ private struct AddCountdownSheet: View {
         }
     }
 }
+
+/// 仅限卡片顶部露头区域的触控命中范围，配合前袋皮包实现 100% 物理触控隔绝
+private struct TopStripHitShape: Shape {
+    let height: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let clampedH = min(max(0, height), rect.height)
+        return Path(CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: clampedH))
+    }
+}
+

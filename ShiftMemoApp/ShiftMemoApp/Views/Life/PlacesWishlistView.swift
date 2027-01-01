@@ -50,41 +50,48 @@ struct PlacesWishlistView: View {
         let total = place.activities.count
         let done = place.completedCount
         let isAllDone = total > 0 && done == total
+        let ticketShape = BoardingPassShape(cornerRadius: 16, notchY: 112, notchRadius: 8)
+        let regionCode = place.region.isEmpty ? "DEST" : String(place.region.prefix(4))
 
         return ZStack(alignment: .topTrailing) {
             VStack(alignment: .leading, spacing: 0) {
-                // 登机牌顶栏（主题色细条）
+                // 航空登机牌顶栏
                 HStack {
                     HStack(spacing: 6) {
                         Image(systemName: "airplane")
-                            .font(.caption2.weight(.semibold))
-                        Text("KYLE DESK · BOARDING PASS")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.caption2.weight(.bold))
+                        Text("KYLE AIR · BOARDING PASS")
+                            .font(.system(size: 10, weight: .bold))
                     }
                     .foregroundStyle(AppTheme.onAccent)
 
                     Spacer()
 
-                    if !place.region.isEmpty {
-                        Text(place.region)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(AppTheme.onAccent.opacity(0.9))
-                    }
+                    Text("CLASS · FIRST")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(AppTheme.onAccent.opacity(0.86))
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .background(isAllDone ? AppTheme.positive : AppTheme.accentFill)
 
                 VStack(alignment: .leading, spacing: 10) {
+                    // 目的地与航班式元数据
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(place.name)
-                                .font(.title3.weight(.semibold))
+                                .font(.title3.weight(.bold))
                                 .foregroundStyle(AppTheme.textPrimary)
+                            HStack(spacing: 12) {
+                                flightMetaField(label: "PASSENGER", value: "KYLE")
+                                flightMetaField(label: "REGION", value: regionCode)
+                                flightMetaField(label: "PROGRESS", value: total > 0 ? "\(done)/\(total)" : "待定")
+                            }
                             if !place.note.isEmpty {
                                 Text(place.note)
                                     .font(.caption)
                                     .foregroundStyle(AppTheme.textSecondary)
+                                    .padding(.top, 2)
                             }
                         }
 
@@ -106,8 +113,10 @@ struct PlacesWishlistView: View {
                         }
                     }
 
-                    PerforatedTearLine(showsNotches: true, notchSize: 12, notchColor: AppTheme.bg)
-                        .padding(.horizontal, -14)
+                    // 虚线撕口（对齐左右真实镂空半圆缺口）
+                    PerforatedTearLine(showsNotches: false, lineColor: AppTheme.textMuted.opacity(0.35))
+                        .padding(.horizontal, -4)
+                        .padding(.top, 2)
 
                     if total > 0 {
                         HStack(spacing: 8) {
@@ -143,7 +152,7 @@ struct PlacesWishlistView: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 2)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(AppTheme.raised))
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(AppTheme.raised.opacity(0.82)))
 
                         Button {
                             targetPlaceForActivity = place
@@ -154,22 +163,70 @@ struct PlacesWishlistView: View {
                         }
                         .buttonStyle(.tactileControl)
                     }
+
+                    // 登机牌底部条形码
+                    HStack(spacing: 10) {
+                        BarcodeStripView(seed: "BOARD-\(place.id.uuidString)-\(place.name)", color: AppTheme.textPrimary.opacity(0.72))
+                            .frame(width: 118, height: 18)
+                        Spacer()
+                        Text("KD-\(String(place.id.uuidString.prefix(6)).uppercased())")
+                            .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(AppTheme.textMuted)
+                    }
+                    .padding(.top, 2)
                 }
                 .padding(14)
             }
-            .clipShape(RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous))
-            .tactilePaperCard(cornerRadius: AppTheme.cardRadius)
+            .background {
+                ZStack {
+                    ticketShape.fill(AppTheme.paper)
+                    Image("tex_cotton_paper")
+                        .resizable(resizingMode: .tile)
+                        .opacity(0.14)
+                }
+                .clipShape(ticketShape)
+            }
+            .clipShape(ticketShape)
+            .overlay(ticketShape.stroke(AppTheme.hairline, lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.10), radius: 8, x: 0, y: 3)
 
-            // 右上倾斜圆形邮戳 / 全部完成后盖上朱红「圆满通章」
-            WaxSealStampView(
-                text: isAllDone ? "圆满通章" : (done > 0 ? "旅途进行中" : "拟定出发"),
-                subtitle: isAllDone ? "\(total)/\(total)" : (total > 0 ? "\(done)/\(total)" : nil),
-                color: isAllDone ? AppTheme.waxRed : AppTheme.textMuted.opacity(0.65),
-                size: isAllDone ? 62 : 52,
-                angleDegrees: isAllDone ? -14 : 11
-            )
-            .padding(.top, 38)
-            .padding(.trailing, 42)
+            // 右上邮戳：进行中为做旧印泥邮戳，全部完成砸下 3D 朱红火漆「圆满通章」
+            if isAllDone {
+                WaxSealStampView(
+                    text: "圆满通章",
+                    subtitle: "\(total)/\(total)",
+                    color: AppTheme.waxRed,
+                    size: 62,
+                    angleDegrees: -13,
+                    style: .waxSeal
+                )
+                .id("wax-\(place.id.uuidString)-\(isAllDone)")
+                .padding(.top, 38)
+                .padding(.trailing, 42)
+            } else {
+                WaxSealStampView(
+                    text: done > 0 ? "旅途进行" : "拟定出发",
+                    subtitle: total > 0 ? "\(done)/\(total)" : nil,
+                    color: AppTheme.textMuted.opacity(0.75),
+                    size: 54,
+                    angleDegrees: 11,
+                    style: .inkPostmark
+                )
+                .padding(.top, 40)
+                .padding(.trailing, 44)
+            }
+        }
+    }
+
+    private func flightMetaField(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label)
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(AppTheme.textMuted)
+            Text(value)
+                .font(.system(size: 11, weight: .bold).monospacedDigit())
+                .foregroundStyle(AppTheme.textPrimary)
+                .lineLimit(1)
         }
     }
 
@@ -320,3 +377,49 @@ private struct AddPlaceActivitySheet: View {
         }
     }
 }
+
+/// 真镂空航空登机牌轮廓（左右两侧半圆撕口缺口）
+private struct BoardingPassShape: Shape {
+    var cornerRadius: CGFloat = 16
+    var notchY: CGFloat = 112
+    var notchRadius: CGFloat = 8
+
+    func path(in rect: CGRect) -> Path {
+        let minX = rect.minX
+        let maxX = rect.maxX
+        let minY = rect.minY
+        let maxY = rect.maxY
+        let r = min(cornerRadius, min(rect.width, rect.height) * 0.25)
+        let clampedNotchY = min(max(minY + r + notchRadius + 4, notchY), maxY - r - notchRadius - 4)
+
+        var p = Path()
+        p.move(to: CGPoint(x: minX + r, y: minY))
+        p.addLine(to: CGPoint(x: maxX - r, y: minY))
+        p.addQuadCurve(to: CGPoint(x: maxX, y: minY + r), control: CGPoint(x: maxX, y: minY))
+        p.addLine(to: CGPoint(x: maxX, y: clampedNotchY - notchRadius))
+        p.addArc(
+            center: CGPoint(x: maxX, y: clampedNotchY),
+            radius: notchRadius,
+            startAngle: .degrees(-90),
+            endAngle: .degrees(90),
+            clockwise: true
+        )
+        p.addLine(to: CGPoint(x: maxX, y: maxY - r))
+        p.addQuadCurve(to: CGPoint(x: maxX - r, y: maxY), control: CGPoint(x: maxX, y: maxY))
+        p.addLine(to: CGPoint(x: minX + r, y: maxY))
+        p.addQuadCurve(to: CGPoint(x: minX, y: maxY - r), control: CGPoint(x: minX, y: maxY))
+        p.addLine(to: CGPoint(x: minX, y: clampedNotchY + notchRadius))
+        p.addArc(
+            center: CGPoint(x: minX, y: clampedNotchY),
+            radius: notchRadius,
+            startAngle: .degrees(90),
+            endAngle: .degrees(-90),
+            clockwise: true
+        )
+        p.addLine(to: CGPoint(x: minX, y: minY + r))
+        p.addQuadCurve(to: CGPoint(x: minX + r, y: minY), control: CGPoint(x: minX, y: minY))
+        p.closeSubpath()
+        return p
+    }
+}
+

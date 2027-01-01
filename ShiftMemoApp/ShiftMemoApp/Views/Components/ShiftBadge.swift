@@ -94,63 +94,102 @@ struct HeroMyShiftCard: View {
         .sensoryFeedback(.impact(weight: .light), trigger: flipTrigger)
     }
 
-    // MARK: - 挂绳与金属卡扣
+    // MARK: - 编织斜纹挂绳与 3D 金属卡扣
 
     private var lanyardAssembly: some View {
-        VStack(spacing: -2) {
-            // 顶部细挂绳织带
-            HStack(spacing: 6) {
-                Rectangle()
-                    .fill(AppTheme.accentFill.opacity(0.88))
-                    .frame(width: 14, height: 14)
-                    .overlay(
-                        Rectangle()
-                            .stroke(Color.white.opacity(0.32), style: StrokeStyle(lineWidth: 0.8, dash: [2, 2]))
-                            .padding(.horizontal, 2)
-                    )
+        VStack(spacing: -3) {
+            // 斜纹编织织带
+            Canvas { ctx, size in
+                let w = size.width
+                let h = size.height
+                ctx.fill(Path(CGRect(x: 0, y: 0, width: w, height: h)), with: .color(AppTheme.accentFill))
+                var y: CGFloat = -w
+                while y < h + w {
+                    var stripe = Path()
+                    stripe.move(to: CGPoint(x: 0, y: y))
+                    stripe.addLine(to: CGPoint(x: w, y: y + w * 0.55))
+                    ctx.stroke(stripe, with: .color(Color.white.opacity(0.20)), lineWidth: 1.4)
+                    y += 4.5
+                }
+                // 两侧锁边缝线
+                var leftEdge = Path()
+                leftEdge.move(to: CGPoint(x: 2.2, y: 0))
+                leftEdge.addLine(to: CGPoint(x: 2.2, y: h))
+                var rightEdge = Path()
+                rightEdge.move(to: CGPoint(x: w - 2.2, y: 0))
+                rightEdge.addLine(to: CGPoint(x: w - 2.2, y: h))
+                ctx.stroke(leftEdge, with: .color(Color.white.opacity(0.38)), style: StrokeStyle(lineWidth: 0.7, dash: [2, 2]))
+                ctx.stroke(rightEdge, with: .color(Color.white.opacity(0.38)), style: StrokeStyle(lineWidth: 0.7, dash: [2, 2]))
             }
+            .frame(width: 22, height: 18)
+            .clipShape(UnevenRoundedRectangle(topLeadingRadius: 3, topTrailingRadius: 3))
+            .shadow(color: Color.black.opacity(0.18), radius: 2, y: 1)
 
-            // 金属旋转卡扣
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [AppTheme.metalLight, AppTheme.metalDark],
-                        startPoint: .top,
-                        endPoint: .bottom
+            // 金属 D 型扣环 + 旋转卡钳夹
+            ZStack(alignment: .top) {
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(white: 0.92), Color(white: 0.58), Color(white: 0.80)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
                     )
-                )
-                .frame(width: 34, height: 12)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(AppTheme.accent.opacity(0.55), lineWidth: 1)
-                )
+                    .frame(width: 30, height: 11)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.75), lineWidth: 0.8)
+                    )
+
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(white: 0.86), Color(white: 0.45), Color(white: 0.76)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: 11, height: 14)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.black.opacity(0.24), lineWidth: 0.7)
+                    )
+                    .offset(y: 7)
+            }
+            .shadow(color: Color.black.opacity(0.24), radius: 2.5, x: 0, y: 2)
         }
-        .offset(y: 6)
+        .offset(y: 9)
         .allowsHitTesting(false)
     }
 
-    // MARK: - 正面：今日 + 明日并排工牌
+    // MARK: - 正面：拉丝铝挂绳工牌（今日 + 明日）
 
     private var frontCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // 顶部工牌槽孔
+        VStack(alignment: .leading, spacing: 11) {
+            // 顶部工牌凹刻挂孔槽
             HStack {
                 Spacer()
                 Capsule()
-                    .fill(AppTheme.bg)
-                    .frame(width: 44, height: 6)
-                    .overlay(Capsule().strokeBorder(AppTheme.hairline, lineWidth: 0.8))
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.black.opacity(0.28), AppTheme.bg],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: 48, height: 7)
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.75), lineWidth: 0.8))
                 Spacer()
             }
-            .padding(.top, 4)
+            .padding(.top, 5)
 
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(myCategoryTitle)
-                        .font(.caption2.weight(.medium))
+                    Text("KYLE DESK · \(myCategoryTitle)")
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(AppTheme.textMuted)
                     Text(myName.isEmpty ? "Kyle" : myName)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.headline.weight(.bold))
                         .foregroundStyle(AppTheme.textPrimary)
                 }
 
@@ -166,11 +205,11 @@ struct HeroMyShiftCard: View {
                             .font(.caption2.weight(.medium))
                     }
                     .foregroundStyle(AppTheme.textSecondary)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background(
                         RoundedRectangle(cornerRadius: AppTheme.tagRadius, style: .continuous)
-                            .fill(AppTheme.paper.opacity(0.75))
+                            .fill(AppTheme.paper.opacity(0.84))
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: AppTheme.tagRadius, style: .continuous)
@@ -197,11 +236,45 @@ struct HeroMyShiftCard: View {
                     action: onSelectTomorrow
                 )
             }
+
+            // 底部蚀刻工牌条形码与编号
+            HStack(spacing: 10) {
+                BarcodeStripView(
+                    seed: "KYLE-\(myName)-\(myCategoryTitle)",
+                    color: AppTheme.textPrimary.opacity(colorScheme == .dark ? 0.55 : 0.65)
+                )
+                .frame(width: 112, height: 14)
+
+                Spacer()
+
+                Text("ID · NO.001")
+                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+            .padding(.top, 2)
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
-        .padding(.bottom, 16)
-        .background(BrushedMetalCardSurface(cornerRadius: AppTheme.cardRadius + 2))
+        .padding(.bottom, 13)
+        .background {
+            ZStack {
+                BrushedMetalCardSurface(cornerRadius: AppTheme.cardRadius + 2)
+                // 斜向柔和金属反光带
+                RoundedRectangle(cornerRadius: AppTheme.cardRadius + 2, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color.clear,
+                                Color.white.opacity(colorScheme == .dark ? 0.06 : 0.28),
+                                Color.clear
+                            ],
+                            startPoint: UnitPoint(x: 0.10, y: 0.0),
+                            endPoint: UnitPoint(x: 0.85, y: 1.0)
+                        )
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
         .onTapGesture {
             toggleFlip()
         }

@@ -2,8 +2,12 @@ import SwiftUI
 import SwiftData
 import Observation
 import PhotosUI
+import ImageIO
 #if canImport(UIKit)
 import UIKit
+#endif
+#if canImport(WebKit)
+import WebKit
 #endif
 
 /// 心愿购物分组管理器（UserDefaults 持久化：支持自由新增、重命名与彻底删除任意默认/自定义分组）
@@ -1185,6 +1189,9 @@ private struct AddWishBuySheet: View {
     @State private var productSKU = ""
     @State private var coverImageURL = ""
     @State private var customCoverData: Data? = nil
+    @State private var candidateImageURLs: [String] = []
+    @State private var candidateImageDatas: [String: Data] = [:]
+    @State private var showingWebImagePicker = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var historicalLowNote = ""
     @State private var parsedHistory: [WishPricePoint] = []
@@ -1220,7 +1227,7 @@ private struct AddWishBuySheet: View {
                                 } else {
                                     Image(systemName: "wand.and.stars")
                                 }
-                                Text(isParsingLink ? "正在解析与比价..." : "粘贴并解析比价")
+                                Text(isParsingLink ? "正在解析与抓取首图..." : "粘贴并解析比价")
                             }
                         }
                         .liquidGlassProminentAction()
@@ -1273,7 +1280,7 @@ private struct AddWishBuySheet: View {
                 } header: {
                     Text("商品链接 / 淘口令智能解析")
                 } footer: {
-                    Text("支持京东 3.cn、淘宝 m.tb.cn、天猫、拼多多分享文案；会自动展开短链、提取封面与参考历史低价。")
+                    Text("内置网页渲染提取商品主图（默认选中第 1 张），若淘宝提示登录可点下方「网页点选主图」手动轻点选取。")
                 }
 
                 Section("物品与价格") {
@@ -1316,33 +1323,113 @@ private struct AddWishBuySheet: View {
                 Section("Folia 磁贴与封面") {
                     Toggle("加入收藏可交互磁贴墙", isOn: $isFavoriteTile)
 
+                    if !candidateImageURLs.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("商品主图候选（默认选第 1 张，点选切换）")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(AppTheme.textMuted)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(Array(candidateImageURLs.prefix(4).enumerated()), id: \.offset) { idx, imgURL in
+                                        let isPicked = coverImageURL == imgURL
+                                        Button {
+                                            coverImageURL = imgURL
+                                            if let cached = candidateImageDatas[imgURL] {
+                                                customCoverData = cached
+                                            } else {
+                                                Task {
+                                                    let dlPlat: EcommercePlatform = imgURL.contains("360buyimg") ? .jd : (imgURL.contains("alicdn") ? .taobao : platform)
+                                                    if let d = await ProductLinkCompareService.downloadCoverThumbnail(urlString: imgURL, platform: dlPlat) {
+                                                        candidateImageDatas[imgURL] = d
+                                                        if coverImageURL == imgURL {
+                                                            customCoverData = d
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } label: {
+                                            ZStack(alignment: .topTrailing) {
+                                                Color.clear
+                                                    .frame(width: 58, height: 58)
+                                                    .background(AppTheme.raised)
+                                                    .overlay {
+                                                        if let data = candidateImageDatas[imgURL], let uiImg = UIImage(data: data) {
+                                                            Image(uiImage: uiImg).resizable().scaledToFill()
+                                                        } else if let url = URL(string: imgURL) {
+                                                            AsyncImage(url: url) { phase in
+                                                                if case .success(let image) = phase {
+                                                                    image.resizable().scaledToFill()
+                                                                } else {
+                                                                    ProgressView().controlSize(.mini)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                            .strokeBorder(isPicked ? AppTheme.accent : AppTheme.hairline, lineWidth: isPicked ? 2.2 : 0.8)
+                                                    )
+
+                                                Text("\(idx + 1)")
+                                                    .font(.system(size: 8.5, weight: .bold))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 4)
+                                                    .padding(.vertical, 1)
+                                                    .background(Capsule().fill(isPicked ? AppTheme.accentFill : Color.black.opacity(0.6)))
+                                                    .padding(3)
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+
                     HStack(spacing: 12) {
-                        if let customCoverData, let uiImg = UIImage(data: customCoverData) {
-                            Image(uiImage: uiImg)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                                .frame(width: 52, height: 52)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        } else if !coverImageURL.isEmpty, let url = URL(string: coverImageURL) {
-                            AsyncImage(url: url) { phase in
-                                switch phase {
-                                case .success(let image):
-                                    image.resizable().aspectRatio(contentMode: .fill)
-                                default:
-                                    RoundedRectangle(cornerRadius: 10).fill(AppTheme.raised)
+                        Color.clear
+                            .frame(width: 54, height: 54)
+                            .background(AppTheme.raised)
+                            .overlay {
+                                if let customCoverData, let uiImg = UIImage(data: customCoverData) {
+                                    Image(uiImage: uiImg)
+                                        .resizable()
+                                        .scaledToFill()
+                                } else if !coverImageURL.isEmpty, let url = URL(string: coverImageURL) {
+                                    AsyncImage(url: url) { phase in
+                                        switch phase {
+                                        case .success(let image):
+                                            image.resizable().scaledToFill()
+                                        default:
+                                            Image(systemName: "photo").foregroundStyle(AppTheme.textMuted)
+                                        }
+                                    }
+                                } else {
+                                    Image(systemName: "photo").foregroundStyle(AppTheme.textMuted)
                                 }
                             }
-                            .frame(width: 52, height: 52)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
+                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppTheme.hairline, lineWidth: 0.8))
 
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 6) {
                             PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                                 Label("从相册选择磁贴封面", systemImage: "photo")
                                     .font(.subheadline)
                             }
+
+                            if !canonicalURL.isEmpty || !sourceURL.isEmpty || !name.isEmpty {
+                                Button {
+                                    showingWebImagePicker = true
+                                } label: {
+                                    Label("网页点选主图（登录页兜底）", systemImage: "safari")
+                                        .font(.caption)
+                                }
+                            }
+
                             if customCoverData != nil {
-                                Button("移除自定义封面", role: .destructive) {
+                                Button("移除当前封面", role: .destructive) {
                                     customCoverData = nil
                                 }
                                 .font(.caption)
@@ -1402,14 +1489,50 @@ private struct AddWishBuySheet: View {
                 guard let newItem else { return }
                 Task {
                     if let data = try? await newItem.loadTransferable(type: Data.self) {
-                        // 适度压缩封面尺寸保障 SwiftData 流畅读写
-                        if let uiImg = UIImage(data: data),
-                           let jpeg = uiImg.jpegData(compressionQuality: 0.72) {
+                        let downsampled = await Task.detached(priority: .userInitiated) { () -> Data? in
+                            let opts: [CFString: Any] = [
+                                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                kCGImageSourceThumbnailMaxPixelSize: 720,
+                                kCGImageSourceCreateThumbnailWithTransform: true,
+                                kCGImageSourceShouldCacheImmediately: false
+                            ]
+                            guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+                                  let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
+                                return nil
+                            }
+                            #if canImport(UIKit)
+                            return UIImage(cgImage: cg).jpegData(compressionQuality: 0.78)
+                            #else
+                            return data
+                            #endif
+                        }.value
+                        if let downsampled {
+                            customCoverData = downsampled
+                        } else if let uiImg = UIImage(data: data),
+                                  let jpeg = uiImg.jpegData(compressionQuality: 0.72) {
                             customCoverData = jpeg
                         } else {
                             customCoverData = data
                         }
                     }
+                }
+            }
+            .sheet(isPresented: $showingWebImagePicker) {
+                let targetURL = URL(string: !canonicalURL.isEmpty ? canonicalURL : sourceURL)
+                    ?? EcommercePlatform.jd.searchURL(for: name)
+                WebProductImagePickerSheet(
+                    initialURL: targetURL,
+                    platform: platform
+                ) { pickedURL, pickedData in
+                    coverImageURL = pickedURL
+                    if let pickedData {
+                        customCoverData = pickedData
+                        candidateImageDatas[pickedURL] = pickedData
+                    }
+                    if !candidateImageURLs.contains(pickedURL) {
+                        candidateImageURLs.insert(pickedURL, at: 0)
+                    }
+                    showingWebImagePicker = false
                 }
             }
             .onAppear {
@@ -1469,12 +1592,35 @@ private struct AddWishBuySheet: View {
         sourceURL = draft.sourceURL
         canonicalURL = draft.canonicalURL
         productSKU = draft.sku
+
+        candidateImageURLs = Array(draft.galleryImageURLs.prefix(4))
+        candidateImageDatas = [:]
         if !draft.coverImageURL.isEmpty {
             coverImageURL = draft.coverImageURL
-        }
-        if let imgData = draft.coverImageData {
+            if let imgData = draft.coverImageData {
+                customCoverData = imgData
+                candidateImageDatas[draft.coverImageURL] = imgData
+            }
+        } else if let imgData = draft.coverImageData {
             customCoverData = imgData
         }
+
+        // 后台预取其余候选主图缩略图，方便用户一键切换
+        let urlsToPrefetch = candidateImageURLs.filter { $0 != draft.coverImageURL }
+        let fallbackPlatform = draft.platform
+        if !urlsToPrefetch.isEmpty {
+            Task {
+                for urlStr in urlsToPrefetch {
+                    let dlPlat: EcommercePlatform = urlStr.contains("360buyimg") ? .jd : (urlStr.contains("alicdn") ? .taobao : fallbackPlatform)
+                    if let d = await ProductLinkCompareService.downloadCoverThumbnail(urlString: urlStr, platform: dlPlat) {
+                        await MainActor.run {
+                            candidateImageDatas[urlStr] = d
+                        }
+                    }
+                }
+            }
+        }
+
         if let price = draft.currentPrice, price > 0 {
             priceText = price.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f", price) : String(format: "%.2f", price)
         }
@@ -1565,3 +1711,195 @@ private struct AddWishBuySheet: View {
         dismiss()
     }
 }
+
+// MARK: - 可视化内置网页选图弹窗（用于登录墙兜底，用户自行浏览后一键提取当前页商品图）
+
+private struct WebProductImagePickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let initialURL: URL?
+    let platform: EcommercePlatform
+    let onPicked: (String, Data?) -> Void
+
+    @State private var webViewRef: WKWebView?
+    @State private var extractedImages: [String] = []
+    @State private var isExtracting: Bool = false
+    @State private var isDownloadingPick: Bool = false
+    @State private var hintText: String = "打开商品页后，点下方「提取当前页图片」再轻点缩略图"
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                #if canImport(WebKit) && canImport(UIKit)
+                if let initialURL {
+                    PickerWKWebViewRepresentable(url: initialURL, webViewRef: $webViewRef)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView("暂无有效网页链接", systemImage: "safari")
+                }
+                #else
+                ContentUnavailableView("当前平台不支持内置浏览器", systemImage: "safari")
+                #endif
+
+                VStack(spacing: 10) {
+                    Text(hintText)
+                        .font(.caption2)
+                        .foregroundStyle(AppTheme.textSecondary)
+                        .lineLimit(1)
+
+                    if !extractedImages.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(extractedImages, id: \.self) { urlStr in
+                                    Button {
+                                        pickImage(urlStr)
+                                    } label: {
+                                        Color.clear
+                                            .frame(width: 68, height: 68)
+                                            .background(AppTheme.raised)
+                                            .overlay {
+                                                if let u = URL(string: urlStr) {
+                                                    AsyncImage(url: u) { phase in
+                                                        if case .success(let img) = phase {
+                                                            img.resizable().scaledToFill()
+                                                        } else {
+                                                            ProgressView().controlSize(.mini)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .strokeBorder(AppTheme.accent.opacity(0.6), lineWidth: 1)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isDownloadingPick)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                        }
+                        .frame(height: 74)
+                    }
+
+                    Button {
+                        Task { await extractImagesFromVisiblePage() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isExtracting || isDownloadingPick {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "photo.on.rectangle.angled")
+                            }
+                            Text(isExtracting ? "正在扫描页面图片…" : (isDownloadingPick ? "正在下载选中图片…" : "提取当前页商品图"))
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .liquidGlassProminentAction()
+                    .disabled(isExtracting || isDownloadingPick)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                }
+                .padding(.top, 10)
+                .background(AppTheme.paper)
+                .overlay(alignment: .top) { Divider().overlay(AppTheme.hairline) }
+            }
+            .navigationTitle("网页点选商品主图")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func extractImagesFromVisiblePage() async {
+        #if canImport(WebKit) && canImport(UIKit)
+        guard let wv = webViewRef else {
+            hintText = "网页尚未加载完成，请稍候再试"
+            return
+        }
+        isExtracting = true
+        defer { isExtracting = false }
+
+        let js = """
+        (function() {
+            var black = ['sprite', 'favicon', 'avatar', 'icon', 'logo', 'blank.', 'loading', '1x1', 'placeholder', 'badge', 'btn', '.gif', 'base64'];
+            var out = [];
+            var seen = {};
+            var imgs = document.querySelectorAll('img');
+            for (var i = 0; i < imgs.length; i++) {
+                var el = imgs[i];
+                var u = el.currentSrc || el.getAttribute('src') || el.getAttribute('data-src') || el.getAttribute('data-original') || '';
+                if (!u || typeof u !== 'string') continue;
+                u = u.trim();
+                if (u.indexOf('//') === 0) u = 'https:' + u;
+                if (u.indexOf('http://') === 0) u = 'https://' + u.slice(7);
+                if (u.indexOf('https://') !== 0) continue;
+                var l = u.toLowerCase();
+                var skip = false;
+                for (var k = 0; k < black.length; k++) {
+                    if (l.indexOf(black[k]) !== -1) { skip = true; break; }
+                }
+                if (skip) continue;
+                var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
+                var natW = el.naturalWidth || 0;
+                if (natW >= 120 || rect.width >= 90) {
+                    if (!seen[u]) { seen[u] = true; out.push(u); }
+                }
+                if (out.length >= 16) break;
+            }
+            return JSON.stringify(out);
+        })();
+        """
+
+        let raw: Any? = try? await wv.evaluateJavaScript(js)
+        guard let str = raw as? String,
+              let data = str.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [String] else {
+            hintText = "未检测到商品大图，可向下滚动页面后再试"
+            return
+        }
+        let upgraded = arr.map { ProductLinkCompareService.upgradeProductImageResolution($0) }
+        extractedImages = upgraded
+        hintText = upgraded.isEmpty ? "当前视图暂无清晰大图，请先滚动加载商品主图" : "找到 \(upgraded.count) 张图片，轻点任意一张设为磁贴封面"
+        #endif
+    }
+
+    private func pickImage(_ urlStr: String) {
+        isDownloadingPick = true
+        Task {
+            let dlPlat: EcommercePlatform = urlStr.contains("360buyimg") ? .jd : (urlStr.contains("alicdn") ? .taobao : platform)
+            let data = await ProductLinkCompareService.downloadCoverThumbnail(urlString: urlStr, platform: dlPlat)
+            await MainActor.run {
+                isDownloadingPick = false
+                onPicked(urlStr, data)
+            }
+        }
+    }
+}
+
+#if canImport(WebKit) && canImport(UIKit)
+private struct PickerWKWebViewRepresentable: UIViewRepresentable {
+    let url: URL
+    @Binding var webViewRef: WKWebView?
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
+        wv.load(URLRequest(url: url))
+        DispatchQueue.main.async {
+            webViewRef = wv
+        }
+        return wv
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+#endif
+

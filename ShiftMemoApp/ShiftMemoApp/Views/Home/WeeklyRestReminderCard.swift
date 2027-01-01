@@ -150,96 +150,142 @@ struct WeeklyRestReminderCard: View {
         let summary = restSummary
 
         VStack(spacing: 0) {
-            // 双金属活页线圈
-            HStack(spacing: 56) {
-                spiralRing
-                spiralRing
+            // 双组立体黄铜螺旋活页线圈
+            HStack(spacing: 54) {
+                twinSpiralRing
+                twinSpiralRing
             }
-            .offset(y: 6)
-            .zIndex(2)
+            .offset(y: 10)
+            .zIndex(3)
 
-            VStack(alignment: .leading, spacing: 12) {
-                Button {
-                    onSelectDate(summary.targetDate)
-                } label: {
-                    HStack(spacing: 10) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                                .fill(iconTileBackground)
-                                .frame(width: 36, height: 36)
-                            Image(systemName: isTodayOff ? "cup.and.saucer.fill" : "calendar")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(iconForeground)
+            ZStack(alignment: .bottomTrailing) {
+                // 底部叠页纸厚层感
+                RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous)
+                    .fill(AppTheme.paperBack)
+                    .overlay(RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous).strokeBorder(AppTheme.hairline, lineWidth: 0.8))
+                    .offset(y: 4)
+                    .padding(.horizontal, 5)
+
+                VStack(alignment: .leading, spacing: 12) {
+                    Button {
+                        onSelectDate(summary.targetDate)
+                    } label: {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                                    .fill(iconTileBackground)
+                                    .frame(width: 36, height: 36)
+                                Image(systemName: isTodayOff ? "cup.and.saucer.fill" : "calendar")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(iconForeground)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(summary.overline)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(AppTheme.textMuted)
+                                    .lineLimit(1)
+                                Text(summary.headline)
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(AppTheme.textPrimary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                    .contentTransition(.numericText())
+                            }
+
+                            Spacer(minLength: 8)
+
+                            summaryBadge(text: summary.badgeText, style: summary.badgeStyle)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(summary.overline)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(AppTheme.textMuted)
-                                .lineLimit(1)
-                            Text(summary.headline)
-                                .font(.subheadline.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(AppTheme.textPrimary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                                .contentTransition(.numericText())
-                        }
-
-                        Spacer(minLength: 8)
-
-                        summaryBadge(text: summary.badgeText, style: summary.badgeStyle)
-                            .fixedSize(horizontal: true, vertical: false)
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.tactileCard)
+                    .buttonStyle(.tactileCard)
 
-                PerforatedTearLine(showsNotches: true, notchSize: 12, notchColor: AppTheme.bg)
-                    .padding(.horizontal, -14)
+                    PerforatedTearLine(showsNotches: true, notchSize: 12, notchColor: AppTheme.bg)
+                        .padding(.horizontal, -14)
 
-                if !hasMyScheduleThisWeek {
-                    Text("导入本周排班表后，将按周一至周日展示你的休息安排")
-                        .font(.caption)
-                        .foregroundStyle(AppTheme.textSecondary)
-                } else {
-                    HStack(spacing: 6) {
-                        ForEach(daySlots) { slot in
-                            dayCellButton(for: slot)
+                    if !hasMyScheduleThisWeek {
+                        Text("导入本周排班表后，将按周一至周日展示你的休息安排")
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.textSecondary)
+                    } else {
+                        HStack(spacing: 6) {
+                            ForEach(daySlots) { slot in
+                                dayCellButton(for: slot)
+                            }
                         }
-                    }
 
-                    // 连班能量电池条
-                    workStreakBatteryBar
+                        // 连班能量电池条
+                        workStreakBatteryBar
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.top, 18)
+                .padding(.bottom, 14)
+                .tactilePaperCard(
+                    cornerRadius: AppTheme.cardRadius,
+                    highlightedBorder: isTodayOff ? AppTheme.positive.opacity(0.45) : nil
+                )
+
+                // 右下角微卷页高光角标
+                Path { p in
+                    p.move(to: CGPoint(x: 20, y: 0))
+                    p.addLine(to: CGPoint(x: 20, y: 20))
+                    p.addLine(to: CGPoint(x: 0, y: 20))
+                    p.closeSubpath()
+                }
+                .fill(
+                    LinearGradient(
+                        colors: [Color.black.opacity(colorScheme == .dark ? 0.30 : 0.08), AppTheme.paperBack],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .frame(width: 20, height: 20)
+                .clipShape(UnevenRoundedRectangle(bottomTrailingRadius: AppTheme.cardRadius))
+                .allowsHitTesting(false)
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 16)
-            .padding(.bottom, 14)
-            .tactilePaperCard(
-                cornerRadius: AppTheme.cardRadius,
-                highlightedBorder: isTodayOff ? AppTheme.positive.opacity(0.45) : nil
-            )
+            .padding(.bottom, 4)
         }
         .animation(AppMotion.responsive(AppMotion.layout, reduceMotion: reduceMotion), value: summary.headline)
     }
 
-    private var spiralRing: some View {
-        ZStack {
+    private var twinSpiralRing: some View {
+        HStack(spacing: 6) {
+            singleBrassRing
+            singleBrassRing
+        }
+    }
+
+    private var singleBrassRing: some View {
+        VStack(spacing: -5) {
             Capsule()
                 .fill(
                     LinearGradient(
-                        colors: [AppTheme.metalLight, AppTheme.metalDark],
+                        colors: [
+                            Color(red: 0.94, green: 0.82, blue: 0.50),
+                            Color(red: 0.62, green: 0.45, blue: 0.18),
+                            Color(red: 0.90, green: 0.76, blue: 0.42)
+                        ],
                         startPoint: .leading,
                         endPoint: .trailing
                     )
                 )
-                .frame(width: 10, height: 18)
+                .frame(width: 6.5, height: 20)
                 .overlay(
                     Capsule()
-                        .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.22 : 0.72), lineWidth: 0.8)
+                        .strokeBorder(Color.white.opacity(0.55), lineWidth: 0.6)
                 )
+                .shadow(color: Color.black.opacity(0.28), radius: 2, x: 0.5, y: 1.5)
+                .zIndex(2)
+
+            // 纸面穿孔暗圈
+            Circle()
+                .fill(Color.black.opacity(colorScheme == .dark ? 0.72 : 0.36))
+                .frame(width: 8.5, height: 8.5)
+                .overlay(Circle().strokeBorder(Color.black.opacity(0.25), lineWidth: 0.6))
         }
-        .shadow(color: Color.black.opacity(0.18), radius: 2, x: 0, y: 1)
     }
 
     private var workStreakBatteryBar: some View {

@@ -30,6 +30,8 @@ struct AddMemoSheet: View {
 
     @State private var isMatchingMetadata: Bool = false
     @State private var matchStatusText: String?
+    @State private var matchedCandidates: [MatchedMediaMetadata] = []
+    @State private var selectedCandidateIndex: Int = 0
 
     @FocusState private var isTitleFocused: Bool
 
@@ -67,9 +69,9 @@ struct AddMemoSheet: View {
                             } else {
                                 Image(systemName: "photo.badge.plus")
                             }
-                            Text(isMatchingMetadata ? "正在自动匹配封面与资料" : "自动匹配封面与资料")
+                            Text(isMatchingMetadata ? "正在联查豆瓣 / Bangumi / Steam…" : "自动匹配封面与资料")
                             Spacer()
-                            Text(DeepSeekKeychainStore.hasAPIKey ? "公开库+DeepSeek" : "免费公开库")
+                            Text(DeepSeekKeychainStore.hasAPIKey ? "多源+DeepSeek" : "中文多源")
                                 .font(.caption2)
                                 .foregroundStyle(AppTheme.textMuted)
                         }
@@ -92,17 +94,78 @@ struct AddMemoSheet: View {
                     }
                 }
 
+                if matchedCandidates.count > 1 {
+                    Section("候选封面（点击一键切换）") {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                ForEach(Array(matchedCandidates.enumerated()), id: \.element.id) { idx, cand in
+                                    let isPicked = idx == selectedCandidateIndex
+                                    Button {
+                                        selectedCandidateIndex = idx
+                                        applyCandidate(cand)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            ZStack(alignment: .topTrailing) {
+                                                Color.clear
+                                                    .frame(width: 72, height: 98)
+                                                    .background(AppTheme.raised)
+                                                    .overlay {
+                                                        #if canImport(UIKit)
+                                                        if let data = cand.coverImageData, let img = UIImage(data: data) {
+                                                            Image(uiImage: img)
+                                                                .resizable()
+                                                                .scaledToFill()
+                                                        } else {
+                                                            Image(systemName: kind.systemImage)
+                                                                .foregroundStyle(AppTheme.textMuted)
+                                                        }
+                                                        #endif
+                                                    }
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                            .strokeBorder(isPicked ? AppTheme.accent : AppTheme.hairline, lineWidth: isPicked ? 2.5 : 0.8)
+                                                    )
+
+                                                if isPicked {
+                                                    Image(systemName: "checkmark.circle.fill")
+                                                        .font(.caption)
+                                                        .foregroundStyle(AppTheme.accent)
+                                                        .background(Circle().fill(Color.white).padding(2))
+                                                        .padding(3)
+                                                }
+                                            }
+
+                                            Text(cand.canonicalTitle)
+                                                .font(.system(size: 10, weight: isPicked ? .bold : .medium))
+                                                .foregroundStyle(AppTheme.textPrimary)
+                                                .lineLimit(1)
+                                            Text([cand.releaseYear, cand.sourceNote].filter { !$0.isEmpty }.joined(separator: "·"))
+                                                .font(.system(size: 9))
+                                                .foregroundStyle(AppTheme.textMuted)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(width: 72)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
                 Section("封面与资料预览") {
                     HStack(spacing: 12) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 8, style: .continuous).fill(AppTheme.raised)
                             #if canImport(UIKit)
                             if let customCoverData, let uiImg = UIImage(data: customCoverData) {
-                                Image(uiImage: uiImg).resizable().aspectRatio(contentMode: .fill)
+                                Image(uiImage: uiImg).resizable().scaledToFill()
                             } else if !coverImageURL.isEmpty, let url = URL(string: coverImageURL) {
                                 AsyncImage(url: url) { phase in
                                     if case .success(let img) = phase {
-                                        img.resizable().aspectRatio(contentMode: .fill)
+                                        img.resizable().scaledToFill()
                                     } else {
                                         Image(systemName: kind.systemImage).foregroundStyle(AppTheme.textMuted)
                                     }
@@ -112,7 +175,7 @@ struct AddMemoSheet: View {
                             }
                             #endif
                         }
-                        .frame(width: 62, height: 84)
+                        .frame(width: 64, height: 90)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                         VStack(alignment: .leading, spacing: 6) {
@@ -136,7 +199,7 @@ struct AddMemoSheet: View {
 
                     TextField("年份（如：2024）", text: $releaseYear)
                     TextField(kind == .movie ? "导演 / 主创" : "开发商 / 发行商", text: $creatorCredit)
-                    TextField("评分（如：豆瓣 8.5 / MC 88）", text: $ratingText)
+                    TextField("评分（如：豆瓣 8.5 / BGM 8.8）", text: $ratingText)
                     TextField("简介（可选）", text: $summaryText, axis: .vertical).lineLimit(2...4)
                 }
 
@@ -222,11 +285,20 @@ struct AddMemoSheet: View {
         matchStatusText = nil
         defer { isMatchingMetadata = false }
 
-        guard let matched = await MediaMetadataService.autoMatch(title: query, kind: kind) else {
+        let results = await MediaMetadataService.autoMatchCandidates(title: query, kind: kind, limit: 5)
+        guard !results.isEmpty else {
+            matchedCandidates = []
             matchStatusText = "暂未找到公开匹配条目，可手动填写或选封面图"
             return
         }
 
+        matchedCandidates = results
+        selectedCandidateIndex = 0
+        applyCandidate(results[0])
+        matchStatusText = "已匹配 \(results.count) 个候选（默认选中：\(results[0].canonicalTitle) · \(results[0].sourceNote)）"
+    }
+
+    private func applyCandidate(_ matched: MatchedMediaMetadata) {
         if !matched.coverImageURL.isEmpty { coverImageURL = matched.coverImageURL }
         if let data = matched.coverImageData { customCoverData = data }
         if !matched.releaseYear.isEmpty { releaseYear = matched.releaseYear }
@@ -239,7 +311,6 @@ struct AddMemoSheet: View {
         if tagsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matched.suggestedTags.isEmpty {
             tagsText = matched.suggestedTags.joined(separator: " ")
         }
-        matchStatusText = "已匹配：\(matched.canonicalTitle)（来源：\(matched.sourceNote)）"
     }
 
     private func saveItem() {

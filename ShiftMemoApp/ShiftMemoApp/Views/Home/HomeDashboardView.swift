@@ -637,19 +637,65 @@ struct HomeDashboardView: View {
                 }
             }
 
-            // 木质横杆 + 摇曳 3D 衣物挂件穿搭区
+            // 立体木质衣杆（带黄铜端盖与投影）+ 摇曳 3D 衣物挂件穿搭区
             VStack(alignment: .leading, spacing: 0) {
-                // 木质衣柜横杆
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [AppTheme.woodRail.opacity(0.88), AppTheme.woodRail],
-                            startPoint: .top,
-                            endPoint: .bottom
+                HStack(spacing: 0) {
+                    // 左侧黄铜壁挂端盖
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(red: 0.90, green: 0.76, blue: 0.44), Color(red: 0.56, green: 0.42, blue: 0.18)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
                         )
-                    )
-                    .frame(height: 8)
-                    .shadow(color: Color.black.opacity(0.14), radius: 2, x: 0, y: 1)
+                        .frame(width: 7, height: 14)
+
+                    // 圆柱实木横杆（高光+木纹肌理+底影）
+                    ZStack {
+                        Rectangle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        AppTheme.woodRail.opacity(0.68),
+                                        AppTheme.woodRail,
+                                        Color(red: 0.34, green: 0.21, blue: 0.11)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                        Canvas { ctx, size in
+                            var y: CGFloat = 2.0
+                            while y < size.height {
+                                var p = Path()
+                                p.move(to: CGPoint(x: 0, y: y))
+                                p.addCurve(
+                                    to: CGPoint(x: size.width, y: y + (Int(y) % 2 == 0 ? 0.6 : -0.6)),
+                                    control1: CGPoint(x: size.width * 0.35, y: y - 0.8),
+                                    control2: CGPoint(x: size.width * 0.7, y: y + 0.8)
+                                )
+                                ctx.stroke(p, with: .color(Color.black.opacity(0.14)), lineWidth: 0.6)
+                                y += 2.6
+                            }
+                        }
+                        .allowsHitTesting(false)
+                    }
+                    .frame(height: 10)
+                    .shadow(color: Color.black.opacity(0.24), radius: 2.5, x: 0, y: 2)
+
+                    // 右侧黄铜壁挂端盖
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(red: 0.90, green: 0.76, blue: 0.44), Color(red: 0.56, green: 0.42, blue: 0.18)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: 7, height: 14)
+                }
+                .zIndex(2)
 
                 HStack(alignment: .top, spacing: 12) {
                     SwayingGarmentHanger(
@@ -657,7 +703,8 @@ struct HomeDashboardView: View {
                         needsUmbrella: advice.needsUmbrella,
                         reduceMotion: reduceMotion
                     )
-                    .frame(width: 82, height: 86)
+                    .frame(width: 84, height: 88)
+                    .offset(y: -4)
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text(advice.headline)
@@ -708,7 +755,7 @@ struct HomeDashboardView: View {
     }
 }
 
-// MARK: - 轻柔摇曳木质衣架组件
+// MARK: - 轻柔摇曳木质衣架组件（镀铬弯钩 + 弧形实木肩架）
 
 private struct SwayingGarmentHanger: View {
     let garmentAsset: String
@@ -719,27 +766,51 @@ private struct SwayingGarmentHanger: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            // 金属挂钩
+            // 镀铬金属衣架弯钩
             Path { path in
-                path.move(to: CGPoint(x: 41, y: 0))
-                path.addLine(to: CGPoint(x: 41, y: 12))
-                path.addLine(to: CGPoint(x: 20, y: 24))
-                path.move(to: CGPoint(x: 41, y: 12))
-                path.addLine(to: CGPoint(x: 62, y: 24))
+                path.addArc(
+                    center: CGPoint(x: 42, y: 4),
+                    radius: 4.5,
+                    startAngle: .degrees(180),
+                    endAngle: .degrees(30),
+                    clockwise: false
+                )
+                path.addLine(to: CGPoint(x: 42, y: 13))
             }
-            .stroke(AppTheme.woodRail, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+            .stroke(
+                LinearGradient(colors: [Color(white: 0.92), Color(white: 0.50)], startPoint: .leading, endPoint: .trailing),
+                style: StrokeStyle(lineWidth: 2.3, lineCap: .round, lineJoin: .round)
+            )
+
+            // 弧形实木肩架
+            Path { path in
+                path.move(to: CGPoint(x: 15, y: 27))
+                path.addQuadCurve(to: CGPoint(x: 42, y: 13), control: CGPoint(x: 28, y: 16))
+                path.addQuadCurve(to: CGPoint(x: 69, y: 27), control: CGPoint(x: 56, y: 16))
+            }
+            .stroke(
+                LinearGradient(
+                    colors: [AppTheme.woodRail.opacity(0.85), AppTheme.woodRail, Color(red: 0.34, green: 0.21, blue: 0.11)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                style: StrokeStyle(lineWidth: 4.2, lineCap: .round, lineJoin: .round)
+            )
+            .shadow(color: Color.black.opacity(0.18), radius: 2, y: 1.5)
 
             Image(garmentAsset)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .frame(width: 68, height: 68)
-                .offset(y: 16)
+                .shadow(color: Color.black.opacity(0.16), radius: 3, y: 2)
+                .offset(y: 17)
 
             if needsUmbrella {
                 Image("outfit_umbrella")
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 30, height: 30)
+                    .shadow(color: Color.black.opacity(0.18), radius: 2, y: 1.5)
                     .offset(x: 26, y: 50)
             }
         }
